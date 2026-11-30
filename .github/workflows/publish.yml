@@ -1,0 +1,105 @@
+# Publishes a release tag (pushed by release.yml) to npm and pub.dev, then
+# creates the GitHub release. Both registries trust this workflow through
+# GitHub's OIDC identity, so no registry token is stored here:
+#   npm:     package settings > Trusted publisher > GitHub Actions,
+#            repository Aplyna/aplyna-sdk, workflow publish.yml
+#   pub.dev: package admin > Automated publishing > GitHub Actions,
+#            repository Aplyna/aplyna-sdk, tag pattern {{version}}
+# Each publish step skips a version the registry already has, so a failed run
+# can simply be re-run.
+name: Publish
+
+on:
+  push:
+    tags: ["[0-9]+.[0-9]+.[0-9]+"]
+
+concurrency:
+  group: publish-${{ github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  VERSION: ${{ github.ref_name }}
+
+jobs:
+  checks:
+    uses: ./.github/workflows/checks.yml
+    with:
+      version: ${{ github.ref_name }}
+
+  npm:
+    needs: checks
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: react-native
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      # Trusted publishing needs npm 11.5.1 or later.
+      - run: npm install -g npm@^11.5.1
+      - run: npm ci
+      - name: Publish @aplyna/react-native
+        run: |
+          if npm view "@aplyna/react-native@$VERSION" version >/dev/null 2>&1; then
+            echo "::notice::@aplyna/react-native@$VERSION is already on npm."
+            exit 0
+          fi
+          npm publish --access public
+
+  pub:
+    needs: checks
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - id: registry
+        run: |
+          if curl -fsS "https://pub.dev/api/packages/aplyna/versions/$VERSION" >/dev/null 2>&1; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::aplyna $VERSION is already on pub.dev."
+          fi
+      - if: steps.registry.outputs.published != 'true'
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - if: steps.registry.outputs.published != 'true'
+        run: flutter pub get
+        working-directory: flutter
+      # Exchanges this run's GitHub identity for a short-lived pub.dev token,
+      # right before publishing.
+      - if: steps.registry.outputs.published != 'true'
+        uses: dart-lang/setup-dart@v1
+      - if: steps.registry.outputs.published != 'true'
+        run: flutter pub publish --force
+        working-directory: flutter
+
+  github-release:
+    needs: [npm, pub]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            echo "::notice::Release $VERSION already exists."
+            exit 0
+          fi
+          notes=$(awk -v heading="## $VERSION" '$0 == heading { found = 1; next } /^## / { found = 0 } found' flutter/CHANGELOG.md)
+          printf '%s\n\nnpm: https://www.npmjs.com/package/@aplyna/react-native/v/%s\npub.dev: https://pub.dev/packages/aplyna/versions/%s\n' \
+            "${notes:-Aplyna SDK $VERSION}" "$VERSION" "$VERSION" > notes.md
+          gh release create "$VERSION" --verify-tag --title "Aplyna SDK $VERSION" --notes-file notes.md

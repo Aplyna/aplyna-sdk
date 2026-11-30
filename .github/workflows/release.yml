@@ -1,0 +1,72 @@
+# Cuts a release when main carries a version that has no tag yet:
+# the version is set with `node scripts/version.mjs set <version>`.
+# Every SDK is tested first; only then is the tag pushed. The tag is the iOS
+# (Swift Package Manager) release and starts publish.yml for npm and pub.dev.
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      release: ${{ steps.plan.outputs.release }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - id: plan
+        run: |
+          version=$(node scripts/version.mjs current)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if git rev-parse -q --verify "refs/tags/$version" >/dev/null; then
+            echo "release=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::$version is already released; nothing to do."
+          else
+            echo "release=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::Releasing $version."
+          fi
+
+  checks:
+    needs: plan
+    if: needs.plan.outputs.release == 'true'
+    uses: ./.github/workflows/checks.yml
+    with:
+      version: ${{ needs.plan.outputs.version }}
+
+  tag:
+    needs: [plan, checks]
+    runs-on: ubuntu-latest
+    steps:
+      # A tag pushed with the default token would not start publish.yml, so the
+      # tag is pushed with this repository's release deploy key.
+      - uses: actions/checkout@v4
+        with:
+          ssh-key: ${{ secrets.RELEASE_DEPLOY_KEY }}
+      - name: Push the release tag
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          git fetch --tags origin
+          if git rev-parse -q --verify "refs/tags/$VERSION" >/dev/null; then
+            echo "::notice::$VERSION was tagged meanwhile."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$VERSION" -m "Aplyna SDK $VERSION" "$GITHUB_SHA"
+          git push origin "refs/tags/$VERSION"
