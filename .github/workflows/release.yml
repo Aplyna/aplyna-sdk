@@ -1,7 +1,9 @@
 # Cuts a release when main carries a version that has no tag yet:
 # the version is set with `node scripts/version.mjs set <version>`.
 # Every SDK is tested first; only then is the tag pushed. The tag is the iOS
-# (Swift Package Manager) release and starts publish.yml for npm and pub.dev.
+# (Swift Package Manager) release; publish.yml is then started on that tag for
+# npm and pub.dev. A tag pushed with the built-in token does not start other
+# workflows by itself, but a workflow_dispatch run does.
 name: Release
 
 on:
@@ -51,12 +53,11 @@ jobs:
   tag:
     needs: [plan, checks]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
     steps:
-      # A tag pushed with the default token would not start publish.yml, so the
-      # tag is pushed with this repository's release deploy key.
       - uses: actions/checkout@v4
-        with:
-          ssh-key: ${{ secrets.RELEASE_DEPLOY_KEY }}
       - name: Push the release tag
         env:
           VERSION: ${{ needs.plan.outputs.version }}
@@ -64,9 +65,14 @@ jobs:
           git fetch --tags origin
           if git rev-parse -q --verify "refs/tags/$VERSION" >/dev/null; then
             echo "::notice::$VERSION was tagged meanwhile."
-            exit 0
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "$VERSION" -m "Aplyna SDK $VERSION" "$GITHUB_SHA"
+            git push origin "refs/tags/$VERSION"
           fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -a "$VERSION" -m "Aplyna SDK $VERSION" "$GITHUB_SHA"
-          git push origin "refs/tags/$VERSION"
+      - name: Start publishing on the tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: gh workflow run publish.yml --repo "$GITHUB_REPOSITORY" --ref "$VERSION"

@@ -1,10 +1,12 @@
-# Publishes a release tag (pushed by release.yml) to npm and pub.dev, then
-# creates the GitHub release. Both registries trust this workflow through
-# GitHub's OIDC identity, so no registry token is stored here:
+# Publishes a release tag to npm and pub.dev, then creates the GitHub release.
+# release.yml starts it on the tag it created; pushing a tag by hand starts it
+# too. Both registries trust this workflow through GitHub's OIDC identity, so
+# no registry token is stored here:
 #   npm:     package settings > Trusted publisher > GitHub Actions,
 #            repository Aplyna/aplyna-sdk, workflow publish.yml
 #   pub.dev: package admin > Automated publishing > GitHub Actions,
-#            repository Aplyna/aplyna-sdk, tag pattern {{version}}
+#            repository Aplyna/aplyna-sdk, tag pattern {{version}},
+#            publishing from push and from workflow_dispatch events enabled
 # Each publish step skips a version the registry already has, so a failed run
 # can simply be re-run.
 name: Publish
@@ -12,6 +14,7 @@ name: Publish
 on:
   push:
     tags: ["[0-9]+.[0-9]+.[0-9]+"]
+  workflow_dispatch:
 
 concurrency:
   group: publish-${{ github.ref_name }}
@@ -25,6 +28,8 @@ env:
 
 jobs:
   checks:
+    # Only a release tag can be published, never a branch.
+    if: github.ref_type == 'tag'
     uses: ./.github/workflows/checks.yml
     with:
       version: ${{ github.ref_name }}

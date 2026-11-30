@@ -14,8 +14,8 @@ Releases are automatic. Every package in this repository shares one version.
 
 When `main` carries a version without a tag, [`release.yml`](.github/workflows/release.yml)
 runs every SDK's tests and then pushes the tag. The tag is the Swift Package
-Manager release, and it starts [`publish.yml`](.github/workflows/publish.yml),
-which publishes `@aplyna/react-native` to npm and `aplyna` to pub.dev, then
+Manager release. The same workflow then starts [`publish.yml`](.github/workflows/publish.yml)
+on that tag, which publishes `@aplyna/react-native` to npm and `aplyna` to pub.dev, then
 creates the GitHub release with the changelog entry.
 
 npm and pub.dev trust `publish.yml` through GitHub's OIDC identity, so no
