@@ -9,56 +9,52 @@
 
 # Aplyna SDK
 
-In-app purchases, subscriptions, offerings and customer attributes for iOS, Android, Flutter and React Native, backed by the [Aplyna](https://aplyna.com) billing service.
+Add in-app purchases and subscriptions to your app with [Aplyna](https://aplyna.com), the in-app purchase and subscription platform for mobile apps. This repository holds the client SDKs: an early-access iOS billing pilot (StoreKit purchases, restore and server-verified entitlements) for Swift, React Native and Flutter, plus consent-based events, stable assignments and cached remote configuration on iOS and Android.
 
-The `Purchases` API uses the same names, shapes and error codes as RevenueCat's SDKs, so an app that already uses RevenueCat can switch by changing its import and its API key. The implementation is Aplyna's own and talks only to Aplyna.
+[Docs](https://aplyna.com/docs) · [Add in-app purchases](https://aplyna.com/add-in-app-purchases) · [Billing quickstart](https://aplyna.com/docs/billing-quickstart) · [What is available today](https://aplyna.com/docs/availability) · [Pricing](https://aplyna.com/pricing)
 
-| Platform     | Folder                           | Install                                                        |
-| ------------ | -------------------------------- | -------------------------------------------------------------- |
-| iOS (Swift)  | [`ios`](ios)                     | Swift Package Manager: this repository, from `1.0.0`           |
-| Android      | [`android`](android)             | Gradle module from this repository                             |
-| Flutter      | [`flutter`](flutter)             | Git dependency on this repository, path `flutter`              |
-| React Native | [`react-native`](react-native)   | Local package from this repository                             |
+> **Status.** The iOS billing pilot has recorded physical Apple Sandbox lifecycle checks; it is not a general production-readiness claim. Android Play Billing is under device validation and not released.
 
-## Quick start
+| Platform         | Folder                         | Billing      | Events and configuration | Install                                              |
+| ---------------- | ------------------------------ | ------------ | ------------------------ | ---------------------------------------------------- |
+| iOS (Swift)      | [`ios`](ios)                   | Pilot        | Yes                      | Swift Package Manager: this repository, from `1.0.1` |
+| React Native     | [`react-native`](react-native) | iOS pilot    | iOS and Android          | Local package from this repository                   |
+| Flutter          | [`flutter`](flutter)           | iOS pilot    | iOS and Android          | Git dependency on this repository, path `flutter`    |
+| Android (Kotlin) | [`android`](android)           | Not released | Yes                      | Gradle module from this repository                   |
 
-Use the store key of your app from **Apps & API keys** in the Aplyna dashboard (`aplyna_ios_…` or `aplyna_android_…`).
+## Quick start (Swift, Apple Sandbox)
+
+Use the iOS store key of your app from **Apps & API keys** in the Aplyna dashboard.
 
 ```swift
+import Foundation
 import Aplyna
 
-Purchases.configure(withAPIKey: "aplyna_ios_…")
+let billing = try AplynaBillingClient(
+    gatewayURL: URL(string: "https://aplyna.com/api/billing")!,
+    sdkKey: "YOUR_IOS_APP_SDK_KEY",
+    environment: .sandbox,
+    sandboxOnly: true
+)
 
-let offerings = try await Purchases.shared.getOfferings()
-if let package = offerings.current?.monthly {
-    let result = try await Purchases.shared.purchase(package: package)
-    if !result.userCancelled, result.customerInfo.entitlements["premium"]?.isActive == true {
-        // unlock
-    }
-}
+// Run in an async context.
+let products = try await billing.mappedProducts()
+let customerInfo = try await billing.syncPendingPurchases()
 ```
 
-Offerings come from **Product catalog → Offerings** in the dashboard. Access is granted only from purchases the Aplyna service has verified with the store.
+React Native and Flutter use `Aplyna.billing` with the same steps: `configure`, `products`, `purchase`, `restore` and `sync`. See the [billing quickstart](https://aplyna.com/docs/billing-quickstart) for each platform.
 
-## What is included
+Render the returned product names and localized prices, call purchase only after the user selects a product, and offer Restore purchases as a separate action. Access comes only from purchases the Aplyna service has verified with the store.
 
-- Offerings and packages with live store prices
-- Purchase, restore, customer info with caching, and update listeners
-- Trials, renewals, plan changes, billing issues with grace, cancellation
-- `logIn` / `logOut` with anonymous IDs, and customer attributes
-- RevenueCat-compatible error codes, including cancelled, pending, offline and already-in-progress
-- Events, assignments and remote configuration through `AplynaClient`
+## Not included yet
 
-## Differences from RevenueCat
-
-- `logIn` labels this install's customer with your user ID. It does not yet share purchases between devices.
-- Promotional offers, offer codes, eligibility checks, paywall UI, customer center, virtual currencies, web purchases and Amazon are not included.
-- `entitlements.all` lists granted entitlements only.
-- On Android, debuggable builds use the sandbox environment and release builds use production; override with `sandbox(…)` on the configuration builder.
+- Android billing (Play Billing is under device validation).
+- Sharing purchases between devices, promotional offers, offer codes and eligibility checks, paywall UI, customer center and web purchases.
+- The `Purchases` types in the source use RevenueCat-style names. They are not a drop-in replacement for RevenueCat; migration is evaluated per app ([guide](https://aplyna.com/docs/migrate-from-revenuecat)).
 
 ## Requirements
 
-iOS 16+ (StoreKit 2), Android API 23+ (Play Billing 9), Flutter 3.24+, React Native 0.76+ (new architecture).
+iOS 16+ (StoreKit 2), Android API 23+, Flutter 3.24+, React Native 0.76+ (new architecture).
 
 ## License
 

@@ -23,6 +23,8 @@ class AplynaAssignment {
       {'flowId': flowId, 'experimentId': experimentId, 'variant': variant};
 }
 
+enum AplynaAdMobPrecision { unknown, estimated, publisherProvided, precise }
+
 /// One native client per host application. Tracking requires explicit consent.
 class Aplyna {
   Aplyna._();
@@ -83,6 +85,29 @@ class Aplyna {
       if (stepId != null) 'stepId': stepId,
       if (assignment != null) 'assignment': assignment.toJson(),
       'properties': properties
+    });
+  }
+
+  /// Call from Google Mobile Ads onPaidEvent using its original micros.
+  /// Use the same impression ID for an impression and all its retries.
+  static Future<void> trackAdMobRevenue({
+    required String impressionId,
+    required String adUnitId,
+    required int valueMicros,
+    required String currency,
+    required AplynaAdMobPrecision precision,
+  }) {
+    if (valueMicros < 0 || valueMicros > 9007199254740991) {
+      throw ArgumentError.value(valueMicros, 'valueMicros');
+    }
+    return track('admob_paid', properties: {
+      'impression_id': impressionId,
+      'ad_unit_id': adUnitId,
+      'value_micros': valueMicros.toString(),
+      'currency': currency.toUpperCase(),
+      'precision': precision == AplynaAdMobPrecision.publisherProvided
+          ? 'publisher_provided'
+          : precision.name,
     });
   }
 

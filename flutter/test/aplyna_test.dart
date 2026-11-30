@@ -69,4 +69,26 @@ void main() {
     });
     await expectLater(Aplyna.flush(), throwsA(isA<PlatformException>()));
   });
+  test('paid AdMob callbacks keep micros and queue through native tracking', () async {
+    await Aplyna.trackAdMobRevenue(
+      impressionId: 'rewarded-view-1',
+      adUnitId: 'ca-app-pub-3940256099942544/5224354917',
+      valueMicros: 61925,
+      currency: 'usd',
+      precision: AplynaAdMobPrecision.publisherProvided,
+    );
+    expect(calls.single, {
+      'method': 'track',
+      'args': {
+        'name': 'admob_paid',
+        'properties': {
+          'impression_id': 'rewarded-view-1',
+          'ad_unit_id': 'ca-app-pub-3940256099942544/5224354917',
+          'value_micros': '61925',
+          'currency': 'USD',
+          'precision': 'publisher_provided',
+        },
+      },
+    });
+  });
 }

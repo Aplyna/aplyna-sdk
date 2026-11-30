@@ -1,8 +1,7 @@
 {
   "name": "@aplyna/react-native",
-  "version": "1.0.0",
-  "private": true,
-  "description": "Aplyna in-app purchases, subscriptions, events and remote configuration for React Native",
+  "version": "1.0.1",
+  "description": "Aplyna for React Native: iOS StoreKit purchases, restore and server-verified entitlements (billing pilot), plus events, assignments and remote configuration.",
   "license": "MIT",
   "main": "lib/index.js",
   "types": "lib/index.d.ts",
@@ -54,8 +53,23 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/aplyna/aplyna-sdk.git",
+    "url": "git+https://github.com/Aplyna/aplyna-sdk.git",
     "directory": "react-native"
   },
-  "homepage": "https://aplyna.com"
+  "homepage": "https://aplyna.com/docs/react-native",
+  "keywords": [
+    "react-native",
+    "in-app-purchase",
+    "iap",
+    "subscriptions",
+    "storekit",
+    "entitlements",
+    "ios",
+    "onboarding",
+    "ab-testing",
+    "remote-config"
+  ],
+  "bugs": {
+    "url": "https://github.com/Aplyna/aplyna-sdk/issues"
+  }
 }

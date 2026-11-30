@@ -6,9 +6,9 @@ Pod::Spec.new do |s|
   s.version = package['version']
   s.summary = package['description']
   s.homepage = 'https://aplyna.com'
-  s.license = { :type => 'Proprietary' }
-  s.author = { 'Aplyna' => 'support@aplyna.com' }
-  s.source = { :git => 'https://github.com/Forcrazyx/aplyna.git' }
+  s.license = { :type => 'MIT', :file => 'LICENSE' }
+  s.author = { 'Aplyna' => 'contact@aplyna.com' }
+  s.source = { :git => 'https://github.com/Aplyna/aplyna-sdk.git', :tag => package['version'] }
   s.platform = :ios, '16.0'
   s.swift_version = '5.0'
   s.source_files = 'ios/**/*.{h,m,mm,swift}'
