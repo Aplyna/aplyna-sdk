@@ -1,9 +1,12 @@
-# Tests for every SDK. Runs on pull requests, and before each release through
-# release.yml and publish.yml, which pass the version being released.
+# Tests for every SDK. Runs on pull requests and on main (including synced
+# commits), and before each release through release.yml and publish.yml,
+# which pass the version being released.
 name: Checks
 
 on:
   pull_request:
+  push:
+    branches: [main]
   workflow_dispatch:
   workflow_call:
     inputs:
