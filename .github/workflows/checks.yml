@@ -63,6 +63,9 @@ jobs:
       - run: flutter pub get
       - run: flutter analyze
       - run: flutter test
+      # pub warns when a checked-in file changed; show which one if so.
+      - name: Files changed by the Flutter tools
+        run: git status --short && git --no-pager diff
       - run: dart pub publish --dry-run
 
   ios:
