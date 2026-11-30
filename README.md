@@ -11,6 +11,8 @@
 
 Add in-app purchases and subscriptions to your app with [Aplyna](https://aplyna.com), the in-app purchase and subscription platform for mobile apps. This repository holds the client SDKs: an early-access iOS billing pilot (StoreKit purchases, restore and server-verified entitlements) for Swift, React Native and Flutter, plus consent-based events, stable assignments and cached remote configuration on iOS and Android.
 
+[![npm](https://img.shields.io/npm/v/@aplyna/react-native?label=npm)](https://www.npmjs.com/package/@aplyna/react-native) [![pub.dev](https://img.shields.io/pub/v/aplyna?label=pub.dev)](https://pub.dev/packages/aplyna)
+
 [Docs](https://aplyna.com/docs) · [Add in-app purchases](https://aplyna.com/add-in-app-purchases) · [Billing quickstart](https://aplyna.com/docs/billing-quickstart) · [What is available today](https://aplyna.com/docs/availability) · [Pricing](https://aplyna.com/pricing)
 
 > **Status.** The iOS billing pilot has recorded physical Apple Sandbox lifecycle checks; it is not a general production-readiness claim. Android Play Billing is under device validation and not released.
@@ -18,8 +20,8 @@ Add in-app purchases and subscriptions to your app with [Aplyna](https://aplyna.
 | Platform         | Folder                         | Billing      | Events and configuration | Install                                              |
 | ---------------- | ------------------------------ | ------------ | ------------------------ | ---------------------------------------------------- |
 | iOS (Swift)      | [`ios`](ios)                   | Pilot        | Yes                      | Swift Package Manager: this repository, from `1.0.1` |
-| React Native     | [`react-native`](react-native) | iOS pilot    | iOS and Android          | Local package from this repository                   |
-| Flutter          | [`flutter`](flutter)           | iOS pilot    | iOS and Android          | Git dependency on this repository, path `flutter`    |
+| React Native     | [`react-native`](react-native) | iOS pilot    | iOS and Android          | `npm install @aplyna/react-native`                   |
+| Flutter          | [`flutter`](flutter)           | iOS pilot    | iOS and Android          | `flutter pub add aplyna`                             |
 | Android (Kotlin) | [`android`](android)           | Not released | Yes                      | Gradle module from this repository                   |
 
 ## Quick start (Swift, Apple Sandbox)
