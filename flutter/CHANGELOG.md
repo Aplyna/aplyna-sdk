@@ -1,3 +1,8 @@
+## 1.0.4
+
+- Android: a purchase now returns Google Play's order ID (`StoreTransaction.transactionIdentifier`), its purchase token and Google's purchase time. Before, the order ID was empty and the purchase date came from the phone's clock.
+- Android: a release build that a Google Play license tester buys from moves itself to Sandbox. Google does not tell apps which accounts are license testers, so the first test purchase, which the production check rejects as a test purchase, is re-sent to the Sandbox customer as a restore; later launches start in Sandbox.
+
 ## 1.0.3
 
 - iOS: purchases work in the Simulator and in every sandbox build. The store environment is now sandbox as soon as one sign says so: the Simulator, a `sandboxReceipt` receipt (TestFlight, development and App Review builds) or a verified app transaction that is not production. Before, an install with no readable app transaction and no sandbox receipt was taken for production, so an app with only sandbox enabled was refused before the App Store sheet opened. The purchased transaction's signed environment is still verified on the device and on the server.

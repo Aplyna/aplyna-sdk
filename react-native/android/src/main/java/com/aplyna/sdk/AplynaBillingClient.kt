@@ -35,7 +35,9 @@ class AplynaBillingClient(
     private val identities = Mutex()
     private val purchases = Mutex()
     private var state: JSONObject? = null
-    private data class Pending(val product: String, val previousTokens: Set<String>, val result: CompletableDeferred<AplynaBillingCustomerInfo>)
+    private class Pending(val product: String, val previousTokens: Set<String>, val result: CompletableDeferred<AplynaBillingCustomerInfo>) {
+        @Volatile var transaction: AplynaBillingTransaction? = null
+    }
     private val pending = AtomicReference<Pending?>(null)
     @Volatile private var lastUpdateError: String? = null
     private val play = BillingClient.newBuilder(app)
@@ -289,7 +291,10 @@ class AplynaBillingClient(
     /** Explicit restore: moves this Google account's purchases to this device's customer. */
     suspend fun restore(): AplynaBillingCustomerInfo = operations.withLock { reconcile(queryPurchases(), claim = true) }
 
-    suspend fun purchase(activity: Activity, productId: String, options: AplynaBillingPurchaseOptions = AplynaBillingPurchaseOptions()): AplynaBillingCustomerInfo {
+    suspend fun purchase(activity: Activity, productId: String, options: AplynaBillingPurchaseOptions = AplynaBillingPurchaseOptions()): AplynaBillingCustomerInfo =
+        purchaseWithTransaction(activity, productId, options).first
+    /** Same as [purchase], with the Google Play purchase the checkout created. */
+    suspend fun purchaseWithTransaction(activity: Activity, productId: String, options: AplynaBillingPurchaseOptions = AplynaBillingPurchaseOptions()): Pair<AplynaBillingCustomerInfo, AplynaBillingTransaction?> {
         ensureOpen()
         if (sandboxOnly && !googlePlayLicenseTester) throw AplynaBillingException("APLYNA_BILLING_SANDBOX_SETUP", "Google does not expose test-account status before checkout. Configure an actual Google Play license tester and explicitly set googlePlayLicenseTester before Sandbox checkout.")
         if (!purchases.tryLock()) throw AplynaBillingException("APLYNA_BILLING_IN_PROGRESS", "Another Google purchase is already in progress.")
@@ -338,7 +343,7 @@ class AplynaBillingClient(
                 val result = play.launchBillingFlow(activity, prepared.second)
                 if (result.responseCode != BillingClient.BillingResponseCode.OK) throw failure(result)
             }
-            return withTimeout(300_000) { awaiting.result.await() }
+            return withTimeout(300_000) { awaiting.result.await() } to awaiting.transaction
         } finally { awaiting?.let { pending.compareAndSet(it, null) }; purchases.unlock() }
     }
     private fun onPurchasesUpdated(result: BillingResult, values: List<Purchase>) {
@@ -355,7 +360,9 @@ class AplynaBillingClient(
             try {
                 val info = operations.withLock { reconcile(values, waiting?.product) }
                 lastUpdateError = null
-                if (waiting != null && values.any { waiting.product in it.products && it.purchaseState == Purchase.PurchaseState.PURCHASED && billingHash(it.purchaseToken) !in waiting.previousTokens }) {
+                val completed = waiting?.let { w -> values.firstOrNull { w.product in it.products && it.purchaseState == Purchase.PurchaseState.PURCHASED && billingHash(it.purchaseToken) !in w.previousTokens } }
+                if (waiting != null && completed != null) {
+                    waiting.transaction = AplynaBillingTransaction(completed.orderId?.takeIf { it.isNotEmpty() }, completed.purchaseToken, completed.purchaseTime, completed.products)
                     pending.compareAndSet(waiting, null); waiting.result.complete(info)
                 }
             } catch (e: CancellationException) { throw e }

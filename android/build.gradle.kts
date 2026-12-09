@@ -3,7 +3,7 @@ plugins {
     id("org.jetbrains.kotlin.android") version "2.1.20"
 }
 group = "com.aplyna"
-version = "1.0.3"
+version = "1.0.4"
 
 android {
     namespace = "com.aplyna.sdk"

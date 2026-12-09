@@ -60,7 +60,8 @@ class PurchasesBridge(private val context: Context) {
                 args.nullableString("googleReplacementMode")?.let { value -> GoogleReplacementMode.values().firstOrNull { it.name == value }?.let(builder::googleReplacementMode) }
                 val result = purchases.awaitPurchase(builder.build())
                 JSONObject().put("customerInfo", json(result.customerInfo)).put("productIdentifier", product.id)
-                    .put("transaction", JSONObject().put("productIdentifier", product.id).put("purchaseDate", iso(Date(result.storeTransaction.purchaseTime)))).toString()
+                    .put("transaction", JSONObject().put("transactionIdentifier", result.storeTransaction.orderId ?: JSONObject.NULL)
+                        .put("productIdentifier", product.id).put("purchaseDate", iso(Date(result.storeTransaction.purchaseTime)))).toString()
             }
             else -> throw PurchasesException(PurchasesError(PurchasesErrorCode.UnsupportedError, "Unsupported Purchases method."))
         }

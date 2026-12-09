@@ -338,7 +338,13 @@ enum class CacheFetchPolicy {
 enum class LogLevel { VERBOSE, DEBUG, INFO, WARN, ERROR }
 
 data class LogInResult(val customerInfo: CustomerInfo, val created: Boolean)
-data class StoreTransaction(val productIds: List<String>, val purchaseTime: Long)
+/** The Google Play purchase a checkout created: its order ID, purchase token and Google's purchase time. */
+data class StoreTransaction(val productIds: List<String>, val purchaseTime: Long, val orderId: String? = null, val purchaseToken: String? = null) {
+    companion object {
+        internal fun from(transaction: AplynaBillingTransaction?, productId: String, nowMillis: Long = System.currentTimeMillis()) =
+            transaction?.let { StoreTransaction(it.productIds, it.purchaseTime, it.orderId, it.purchaseToken) } ?: StoreTransaction(listOf(productId), nowMillis)
+    }
+}
 data class PurchaseResult(val storeTransaction: StoreTransaction, val customerInfo: CustomerInfo)
 
 /** Customer attributes with RevenueCat's reserved keys and limits. */

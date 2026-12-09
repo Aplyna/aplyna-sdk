@@ -1,6 +1,6 @@
 {
   "name": "@aplyna/react-native",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "Aplyna for React Native: iOS StoreKit purchases, restore and server-verified entitlements (billing pilot), plus events, assignments and remote configuration.",
   "license": "MIT",
   "main": "lib/index.js",

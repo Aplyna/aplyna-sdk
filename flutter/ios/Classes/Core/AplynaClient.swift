@@ -182,7 +182,7 @@ enum AplynaDeviceMetadata {
     static var current: [String: String]? {
         #if os(iOS)
         let version = ProcessInfo.processInfo.operatingSystemVersion
-        var result = ["device_locale": Locale.current.identifier.replacingOccurrences(of: "_", with: "-"), "os_version": "\(version.majorVersion).\(version.minorVersion).\(version.patchVersion)", "sdk_version": "1.0.3"]
+        var result = ["device_locale": Locale.current.identifier.replacingOccurrences(of: "_", with: "-"), "os_version": "\(version.majorVersion).\(version.minorVersion).\(version.patchVersion)", "sdk_version": "1.0.4"]
         result["app_language"] = Bundle.main.preferredLocalizations.first
         result["app_version"] = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
         return result.filter { !$0.value.isEmpty && $0.value.count <= 80 }

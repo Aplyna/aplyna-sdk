@@ -1,6 +1,6 @@
 Pod::Spec.new do |s|
   s.name = 'aplyna'
-  s.version = '1.0.3'
+  s.version = '1.0.4'
   s.summary = 'Aplyna native events, assignments and remote configuration.'
   s.description = s.summary
   s.homepage = 'https://aplyna.com'

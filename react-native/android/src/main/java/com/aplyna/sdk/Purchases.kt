@@ -73,6 +73,8 @@ enum class GoogleReplacementMode(internal val aplyna: AplynaBillingReplacementMo
 class Purchases private constructor(private val configuration: PurchasesConfiguration) : Application.ActivityLifecycleCallbacks {
     companion object {
         private const val STALE_MILLIS = 5 * 60 * 1000L
+        /** Set once the gateway has called this install's Google purchase a test purchase. */
+        private const val LICENSE_TESTER = "googleLicenseTester"
         @Volatile private var instance: Purchases? = null
         @JvmStatic var logLevel: LogLevel = LogLevel.INFO
         @JvmStatic val isConfigured: Boolean get() = instance != null
@@ -87,10 +89,14 @@ class Purchases private constructor(private val configuration: PurchasesConfigur
 
     private val prefs = configuration.context.getSharedPreferences("com.aplyna.purchases", Context.MODE_PRIVATE)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val client = AplynaBillingClient(
+    // Google tells no app whether its account is a license tester. A release build starts in
+    // production; the gateway's answer to the first test purchase moves it to Sandbox (see testerFallback).
+    @Volatile private var client = billingClient(configuration.sandbox || prefs.getBoolean(LICENSE_TESTER, false))
+    private val switching = Mutex()
+    private fun billingClient(sandbox: Boolean) = AplynaBillingClient(
         configuration.context, configuration.apiKey,
-        if (configuration.sandbox) AplynaBillingEnvironment.SANDBOX else AplynaBillingEnvironment.PRODUCTION,
-        sandboxOnly = configuration.sandbox, googlePlayLicenseTester = configuration.sandbox, gatewayUrl = configuration.gatewayUrl)
+        if (sandbox) AplynaBillingEnvironment.SANDBOX else AplynaBillingEnvironment.PRODUCTION,
+        sandboxOnly = sandbox, googlePlayLicenseTester = sandbox, gatewayUrl = configuration.gatewayUrl)
     private val attributes = Mutex()
     @Volatile private var user: String = configuration.appUserID?.takeIf(AppUserIDs::isValid) ?: prefs.getString("appUserID", null) ?: AppUserIDs.anonymous()
     @Volatile private var offerings: Offerings? = null
@@ -139,17 +145,43 @@ class Purchases private constructor(private val configuration: PurchasesConfigur
     suspend fun awaitPurchase(purchaseParams: PurchaseParams): PurchaseResult {
         try {
             runCatching { flushAttributes() }
-            val info = client.purchase(purchaseParams.activity, purchaseParams.product.id,
+            // After a tester fallback the Sandbox restore returns access but no checkout transaction.
+            val (info, transaction) = verified({ it.purchaseWithTransaction(purchaseParams.activity, purchaseParams.product.id,
                 AplynaBillingPurchaseOptions(replacedProductId = purchaseParams.oldProductId, replacementMode = purchaseParams.googleReplacementMode?.aplyna,
-                    offerId = purchaseParams.subscriptionOption?.offerId))
-            return PurchaseResult(StoreTransaction(listOf(purchaseParams.product.productId), System.currentTimeMillis()), publish(info))
+                    offerId = purchaseParams.subscriptionOption?.offerId)) }) { it.restore() to null }
+            return PurchaseResult(StoreTransaction.from(transaction, purchaseParams.product.productId), publish(info))
         } catch (error: Throwable) {
             val mapped = PurchasesError.from(error)
             throw PurchasesTransactionException(mapped, mapped.code == PurchasesErrorCode.PurchaseCancelledError)
         }
     }
-    suspend fun awaitRestore(): CustomerInfo = guarded { publish(client.restore()) }
-    suspend fun awaitSyncPurchases(): CustomerInfo = guarded { publish(client.sync()) }
+    suspend fun awaitRestore(): CustomerInfo = guarded { publish(verified({ it.restore() }) { it.restore() }) }
+    suspend fun awaitSyncPurchases(): CustomerInfo = guarded { publish(verified({ it.sync() }) { it.restore() }) }
+
+    /**
+     * Runs a store verification, moving this install to Sandbox when the gateway answers that the
+     * Google purchase is a test purchase (a license tester's) while this build verifies in production.
+     * Google bound that purchase to the production customer, so it is re-sent to the Sandbox customer
+     * as an explicit restore (claim) through [afterFallback]. Every other error is rethrown unchanged.
+     */
+    private suspend fun <T> verified(work: suspend (AplynaBillingClient) -> T, afterFallback: suspend (AplynaBillingClient) -> T): T {
+        val current = client
+        return try { work(current) } catch (error: AplynaBillingException) {
+            if (current.environment != AplynaBillingEnvironment.PRODUCTION || error.code != "APLYNA_HTTP_422" ||
+                error.message?.contains("environment mismatch") != true) throw error
+            afterFallback(testerFallback(current))
+        }
+    }
+    private suspend fun testerFallback(from: AplynaBillingClient): AplynaBillingClient = switching.withLock {
+        if (client !== from) return@withLock client
+        prefs.edit().putBoolean(LICENSE_TESTER, true).remove("customerInfo").apply()
+        val sandbox = billingClient(true)
+        client = sandbox; offerings = null; latest = null
+        from.close()
+        // The Sandbox customer is new: give it this install's app user ID too.
+        if (!isAnonymous) { queueAttributes(mapOf("\$appUserId" to user), validate = false); runCatching { flushAttributes() } }
+        sandbox
+    }
 
     // Customer info
 
@@ -174,7 +206,7 @@ class Purchases private constructor(private val configuration: PurchasesConfigur
         }
     }
     fun invalidateCustomerInfoCache() { latest = null }
-    private suspend fun refresh(): CustomerInfo = publish(client.sync())
+    private suspend fun refresh(): CustomerInfo = publish(verified({ it.sync() }) { it.restore() })
     private fun cachedOnDisk(): AplynaBillingCustomerInfo? =
         prefs.getString("customerInfo", null)?.let { runCatching { AplynaBillingCustomerInfo(JSONObject(it)) }.getOrNull() }
 

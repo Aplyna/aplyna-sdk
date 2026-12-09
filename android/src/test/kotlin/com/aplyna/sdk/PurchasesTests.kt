@@ -227,4 +227,14 @@ class PurchasesBridgeTests {
         val offline = PurchasesBridge.errorPayload(AplynaBillingException("APLYNA_BILLING_OFFLINE", "offline"))
         assertEquals("10", offline.first); assertFalse(offline.third.getBoolean("userCancelled"))
     }
+
+    @Test fun storeTransactionCarriesGooglesOrderAndPurchaseTime() {
+        val now = billingDateMillis("2026-11-12T12:00:00Z")
+        val bought = StoreTransaction.from(AplynaBillingTransaction("GPA.3341-2207-1180-49217", "token-1", now - 4_000, listOf("subscription")), "subscription:monthly", nowMillis = now)
+        assertEquals("GPA.3341-2207-1180-49217", bought.orderId); assertEquals("token-1", bought.purchaseToken)
+        assertEquals(now - 4_000, bought.purchaseTime); assertEquals(listOf("subscription"), bought.productIds)
+        // Without a new Play purchase (none returned by the checkout), only the product and the current time are known.
+        val unknown = StoreTransaction.from(null, "subscription:monthly", nowMillis = now)
+        assertNull(unknown.orderId); assertNull(unknown.purchaseToken); assertEquals(now, unknown.purchaseTime); assertEquals(listOf("subscription:monthly"), unknown.productIds)
+    }
 }

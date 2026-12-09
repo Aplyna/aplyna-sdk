@@ -52,6 +52,8 @@ enum class AplynaBillingReplacementMode(val playValue: Int) {
     WITH_TIME_PRORATION(1), CHARGE_PRORATED_PRICE(2), WITHOUT_PRORATION(3), CHARGE_FULL_PRICE(5), DEFERRED(6)
 }
 /** `offerId` names one of the offers returned by products(); offer tokens change between store queries, the ID does not. */
+/** The Google Play purchase a completed checkout created. Google omits `orderId` for some test and promotional purchases. */
+data class AplynaBillingTransaction(val orderId: String?, val purchaseToken: String, val purchaseTime: Long, val productIds: List<String>)
 data class AplynaBillingPurchaseOptions(val basePlanId: String? = null, val offerToken: String? = null, val replacedProductId: String? = null, val replacementMode: AplynaBillingReplacementMode? = null, val offerId: String? = null)
 
 internal data class BillingCatalogProduct(val id: String, val productId: String, val basePlanId: String?, val type: String = "subscription") {
