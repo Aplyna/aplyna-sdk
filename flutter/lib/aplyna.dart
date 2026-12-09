@@ -74,6 +74,23 @@ class Aplyna {
     await _invoke('refreshTrackingAuthorizationStatus');
   }
 
+  /// Reports the identifiers Meta uses to match this customer's verified
+  /// purchases to its ads (Integrations → Meta Conversions API). Pass the
+  /// billing App User ID, the Meta SDK anonymous ID and, when the user allows
+  /// tracking, the IDFA or Google advertising ID your app read. Aplyna never
+  /// reads an advertising ID or shows the tracking prompt. Call after consent,
+  /// again once the iOS tracking prompt is answered, then call flush.
+  static Future<void> setMetaAttribution(
+      {required String appUserId,
+      String? anonymousId,
+      String? advertisingId}) async {
+    await _invoke('setMetaAttribution', {
+      'appUserId': appUserId,
+      'anonymousId': (anonymousId?.isEmpty ?? true) ? null : anonymousId,
+      'advertisingId': (advertisingId?.isEmpty ?? true) ? null : advertisingId,
+    });
+  }
+
   static Future<void> track(String name,
       {String? flowId,
       String? stepId,

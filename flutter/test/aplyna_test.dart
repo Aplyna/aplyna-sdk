@@ -69,6 +69,27 @@ void main() {
     });
     await expectLater(Aplyna.flush(), throwsA(isA<PlatformException>()));
   });
+  test('Meta attribution forwards the host identifiers and never invents one',
+      () async {
+    await Aplyna.setMetaAttribution(
+        appUserId: 'customer_one',
+        anonymousId: 'XZ1A2B3C4D-5E6F',
+        advertisingId: '6D92078A-8246-4BA4-AE5B-76104861E7DC');
+    expect(calls.single, {
+      'method': 'setMetaAttribution',
+      'args': {
+        'appUserId': 'customer_one',
+        'anonymousId': 'XZ1A2B3C4D-5E6F',
+        'advertisingId': '6D92078A-8246-4BA4-AE5B-76104861E7DC',
+      },
+    });
+    await Aplyna.setMetaAttribution(appUserId: 'customer_one', anonymousId: '');
+    expect(calls.last['args'], {
+      'appUserId': 'customer_one',
+      'anonymousId': null,
+      'advertisingId': null,
+    });
+  });
   test('paid AdMob callbacks keep micros and queue through native tracking', () async {
     await Aplyna.trackAdMobRevenue(
       impressionId: 'rewarded-view-1',

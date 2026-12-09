@@ -182,13 +182,25 @@ enum AplynaDeviceMetadata {
     static var current: [String: String]? {
         #if os(iOS)
         let version = ProcessInfo.processInfo.operatingSystemVersion
-        var result = ["device_locale": Locale.current.identifier.replacingOccurrences(of: "_", with: "-"), "os_version": "\(version.majorVersion).\(version.minorVersion).\(version.patchVersion)", "sdk_version": "1.0.0"]
+        var result = ["device_locale": Locale.current.identifier.replacingOccurrences(of: "_", with: "-"), "os_version": "\(version.majorVersion).\(version.minorVersion).\(version.patchVersion)", "sdk_version": "1.0.2"]
         result["app_language"] = Bundle.main.preferredLocalizations.first
         result["app_version"] = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
         return result.filter { !$0.value.isEmpty && $0.value.count <= 80 }
         #else
         return nil
         #endif
+    }
+}
+/// Device facts Meta's app events expect. No advertising or vendor identifier is read here.
+enum AplynaMetaDevice {
+    static var current: [String: String] {
+        let version = ProcessInfo.processInfo.operatingSystemVersion
+        var result = ["os_version": "\(version.majorVersion).\(version.minorVersion).\(version.patchVersion)", "locale": Locale.current.identifier.replacingOccurrences(of: "_", with: "-"), "timezone": TimeZone.current.identifier]
+        result["app_version"] = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        result["app_build"] = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+        var system = utsname(); uname(&system)
+        result["device_model"] = withUnsafePointer(to: &system.machine) { $0.withMemoryRebound(to: CChar.self, capacity: 1) { String(cString: $0) } }
+        return result.filter { !$0.value.isEmpty && $0.value.count <= 40 }
     }
 }
 private struct CustomerAttributes: Codable, Sendable {
@@ -241,13 +253,15 @@ public actor AplynaClient {
     private let authorizationStatusProvider: @Sendable () -> AplynaATTStatus?
     private var collectingAppleAds = false
     private let appleAdsTokenProvider: @Sendable () throws -> String?
+    private let metaDeviceProvider: @Sendable () -> [String: String]
     private var authorizationObserver: ATTActivationObserver?
 
     public init(baseURL: URL, apiKey: String, installationID: String, cacheDirectory: URL? = nil, session: URLSession = .shared) {
         self.init(baseURL: baseURL, apiKey: apiKey, installationID: installationID, cacheDirectory: cacheDirectory, session: session, authorizationStatusProvider: { AplynaATTStatus.current }, deviceMetadataProvider: { AplynaDeviceMetadata.current })
     }
-    init(baseURL: URL, apiKey: String, installationID: String, cacheDirectory: URL? = nil, session: URLSession = .shared, authorizationStatusProvider: @escaping @Sendable () -> AplynaATTStatus?, appleAdsTokenProvider: @escaping @Sendable () throws -> String? = { try appleAdsAttributionToken() }, deviceMetadataProvider: @escaping @Sendable () -> [String: String]? = { nil }) {
+    init(baseURL: URL, apiKey: String, installationID: String, cacheDirectory: URL? = nil, session: URLSession = .shared, authorizationStatusProvider: @escaping @Sendable () -> AplynaATTStatus?, appleAdsTokenProvider: @escaping @Sendable () throws -> String? = { try appleAdsAttributionToken() }, deviceMetadataProvider: @escaping @Sendable () -> [String: String]? = { nil }, metaDeviceProvider: @escaping @Sendable () -> [String: String] = { AplynaMetaDevice.current }) {
         self.deviceMetadataProvider = deviceMetadataProvider
+        self.metaDeviceProvider = metaDeviceProvider
         self.appleAdsTokenProvider = appleAdsTokenProvider
         self.authorizationStatusProvider = authorizationStatusProvider
         self.baseURL = baseURL; self.apiKey = apiKey; self.installationID = installationID; self.session = session
@@ -330,6 +344,28 @@ public actor AplynaClient {
         guard consent && generation == consentGeneration else { return }
         // Only a delivery marker is persisted; the Apple token is never written to disk.
         try write(Data("accepted".utf8), to: marker)
+    }
+    /// Reports the identifiers Meta uses to match this customer's verified purchases to its ads
+    /// (Integrations → Meta Conversions API). `appUserID` is the billing App User ID,
+    /// `anonymousID` the Meta SDK's `AppEvents.shared.anonymousID`, and `advertisingID` the IDFA
+    /// your app read after tracking was authorized. Aplyna never reads an advertising ID and
+    /// never shows the tracking prompt; it adds the current ATT status and basic device facts.
+    /// Call after consent, again once the tracking prompt is answered and when the billing user
+    /// changes, then `flush()`. Nothing is queued without a usable identifier.
+    public func setMetaAttribution(appUserID: String, anonymousID: String? = nil, advertisingID: String? = nil) throws {
+        guard consent else { throw AplynaError.consentRequired }
+        guard !appUserID.isEmpty, appUserID.count <= 500, appUserID.unicodeScalars.allSatisfy({ $0.value > 31 && $0.value != 127 }) else { throw AplynaError.invalidResponse }
+        if let anonymousID, anonymousID.range(of: "^[A-Za-z0-9_-]{8,128}$", options: .regularExpression) == nil { throw AplynaError.invalidResponse }
+        if let advertisingID, UUID(uuidString: advertisingID) == nil { throw AplynaError.invalidResponse }
+        // An advertising ID of zeros means tracking is limited: it is never reported.
+        let advertising = advertisingID.flatMap { $0.allSatisfy { $0 == "0" || $0 == "-" } ? nil : $0 }
+        guard anonymousID != nil || advertising != nil else { return }
+        var properties = metaDeviceProvider()
+        properties["app_user_id"] = appUserID
+        properties["anon_id"] = anonymousID
+        properties["advertising_id"] = advertising
+        properties["tracking_status"] = authorizationStatusProvider()?.rawValue
+        try track(name: "meta_identity", properties: properties)
     }
     public var pendingEventCount: Int { queue.count }
     public func track(name: String, flowID: String? = nil, stepID: String? = nil, assignment: AplynaAssignment? = nil, properties: [String: String] = [:]) throws {

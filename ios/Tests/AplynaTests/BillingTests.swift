@@ -27,6 +27,23 @@ final class BillingTests: XCTestCase {
         XCTAssertEqual(value.subscriptions?.first?.status, "grace_period")
         XCTAssertEqual(value.subscriptions?.first?.billingRetry, true)
     }
+    func testProductMappingIsReusedForFiveMinutesThenReadAgain() throws {
+        let json = #"{"products":[{"identifier":"annual","provider":"apple","type":"subscription","entitlements":["premium"]}]}"#
+        let entries = try JSONDecoder().decode(BillingProducts.self, from: Data(json.utf8)).products
+        var cache = BillingMappingCache()
+        let read = Date(timeIntervalSince1970: 1_800_000_000)
+        XCTAssertNil(cache.entries(now: read), "Nothing is reused before the first server read")
+        cache.store(entries, now: read)
+        XCTAssertEqual(cache.entries(now: read.addingTimeInterval(299))?.first?.identifier, "annual")
+        XCTAssertNil(cache.entries(now: read.addingTimeInterval(300)), "An old mapping is read from the server again")
+        XCTAssertNil(cache.entries(now: read.addingTimeInterval(-60)), "A clock set back never extends the reuse")
+    }
+    func testMissingAppTransactionFallsBackToTheReceiptNameExceptForSandboxOnlyClients() {
+        XCTAssertEqual(AplynaBillingClient.assumedStoreEnvironment(receiptName: "sandboxReceipt", sandboxOnly: false), "sandbox")
+        XCTAssertEqual(AplynaBillingClient.assumedStoreEnvironment(receiptName: "receipt", sandboxOnly: false), "production")
+        XCTAssertEqual(AplynaBillingClient.assumedStoreEnvironment(receiptName: nil, sandboxOnly: false), "production")
+        XCTAssertNil(AplynaBillingClient.assumedStoreEnvironment(receiptName: "sandboxReceipt", sandboxOnly: true), "A sandbox-only client needs Apple's verified answer")
+    }
     func testBillingBridgeDoesNotRequireAnalyticsConsentAndRejectsTestStoreKeys() async throws {
         let bridge = AplynaBillingBridge()
         do {

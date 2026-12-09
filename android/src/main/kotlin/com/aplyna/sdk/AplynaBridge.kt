@@ -50,6 +50,7 @@ class AplynaBridge(private val storageDirectory: File, private val context: Cont
             "collectAppleAdsAttribution" -> Unit // iOS-only attribution
             "refreshTrackingAuthorizationStatus" -> Unit
             "setAppLanguage" -> sdk.setAppLanguage(optionalText(args, "language"))
+            "setMetaAttribution" -> sdk.setMetaAttribution(text(args, "appUserId"), optionalText(args, "anonymousId"), optionalText(args, "advertisingId"))
             "pendingEventCount" -> return sdk.pendingEventCount().toString()
             "assignment" -> {
                 val value = sdk.assignment(identifier(text(args, "flowId")))

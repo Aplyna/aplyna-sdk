@@ -107,6 +107,9 @@ class AplynaBillingClient(
         return value
     }
     suspend fun customerInfo(): AplynaBillingCustomerInfo = operations.withLock { info() }
+    /** Lets the app's own backend read this customer's verified info from the Aplyna gateway
+     *  (`GET /v1/customers/{id}` with the SDK key and `X-Aplyna-Customer-Token`). Send it only over HTTPS to your own server. */
+    suspend fun serverCredential(): JSONObject = identity().let { JSONObject().put("customerId", it.getString("id")).put("customerToken", it.getString("customerToken")).put("environment", environment.value) }
     /** Stable billing customer for this install. */
     suspend fun customerId(): String = identity().getString("id")
     /** Offerings and packages from the product catalog. projectId is only needed for legacy app-wide keys. */
@@ -120,18 +123,19 @@ class AplynaBillingClient(
             throw AplynaBillingException("APLYNA_BILLING_SCOPE", "The billing gateway must verify this Google Play package and environment before store UI opens.")
         if (!catalog.optBoolean("googleBillingReady", false)) throw AplynaBillingException("APLYNA_BILLING_NOT_READY", "Configure Google Play server verification before opening checkout.")
         val values = catalog.getJSONArray("products").objects().filter {
-            it.getString("provider") == "google" && it.getString("type") == "subscription" && it.getJSONArray("entitlements").length() > 0
+            it.getString("provider") == "google" && (it.getString("type") == "consumable" ||
+                it.getString("type") in setOf("subscription", "non_consumable") && it.getJSONArray("entitlements").length() > 0)
         }
-        if (values.size > 100) throw AplynaBillingException("APLYNA_BILLING_LIMIT", "The mapped subscription catalog exceeds 100 entries.")
-        return values.map { BillingCatalogProduct.parse(it.getString("identifier")) }
+        if (values.size > 100) throw AplynaBillingException("APLYNA_BILLING_LIMIT", "The mapped product catalog exceeds 100 entries.")
+        return values.map { BillingCatalogProduct.parse(it.getString("identifier"), it.getString("type")) }
     }
-    private suspend fun details(ids: List<String>): List<ProductDetails> {
+    private suspend fun details(ids: List<String>, type: String = BillingClient.ProductType.SUBS): List<ProductDetails> {
         ready()
         val result = mutableListOf<ProductDetails>()
         for (batch in ids.distinct().chunked(20)) result += withContext(Dispatchers.Main.immediate) {
             withTimeout(60_000) { suspendCancellableCoroutine<List<ProductDetails>> { continuation ->
                 val params = QueryProductDetailsParams.newBuilder().setProductList(batch.map {
-                    QueryProductDetailsParams.Product.newBuilder().setProductId(it).setProductType(BillingClient.ProductType.SUBS).build()
+                    QueryProductDetailsParams.Product.newBuilder().setProductId(it).setProductType(type).build()
                 }).build()
                 play.queryProductDetailsAsync(params) { response, products ->
                     if (continuation.isActive) {
@@ -147,24 +151,35 @@ class AplynaBillingClient(
         value.pricingPhases.pricingPhaseList.map { AplynaBillingPricingPhase(it.formattedPrice, it.priceAmountMicros.toString(), it.priceCurrencyCode, it.billingPeriod, it.billingCycleCount, it.recurrenceMode) }, value.offerTags.toList())
     private suspend fun mapped(): Pair<List<AplynaBillingProduct>, Map<String, ProductDetails>> {
         val catalog = catalog()
-        val details = details(catalog.map { it.productId }).associateBy { it.productId }
-        val rows = catalog.flatMap { item ->
+        val subscriptions = catalog.filter { !it.oneTime }
+        val oneTime = catalog.filter { it.oneTime }
+        val details = (details(subscriptions.map { it.productId }) +
+            (if (oneTime.isEmpty()) emptyList() else details(oneTime.map { it.productId }, BillingClient.ProductType.INAPP))).associateBy { it.productId }
+        val single = oneTime.mapNotNull { item ->
+            val detail = details[item.productId] ?: return@mapNotNull null
+            val single = detail.oneTimePurchaseOfferDetails ?: return@mapNotNull null
+            AplynaBillingProduct(item.id, detail.name, single.formattedPrice, item.productId, "", emptyList(), item.type, single.priceAmountMicros.toString(), single.priceCurrencyCode)
+        }
+        val rows = single + subscriptions.flatMap { item ->
             val detail = details[item.productId] ?: return@flatMap emptyList()
             (detail.subscriptionOfferDetails ?: emptyList()).filter { item.basePlanId == null || it.basePlanId == item.basePlanId }.groupBy { it.basePlanId }.map { (basePlan, values) ->
                 val offers = values.map(::offer)
                 val regular = offers.firstOrNull { it.offerId == null }
-                val price = regular?.pricingPhases?.lastOrNull()?.price ?: offers.first().pricingPhases.lastOrNull()?.price.orEmpty()
-                AplynaBillingProduct(item.id, detail.name, price, item.productId, basePlan, offers)
+                val recurring = regular?.pricingPhases?.lastOrNull() ?: offers.first().pricingPhases.lastOrNull()
+                AplynaBillingProduct(item.id, detail.name, recurring?.price.orEmpty(), item.productId, basePlan, offers, "subscription", recurring?.amountMicros.orEmpty(), recurring?.currency.orEmpty(), recurring?.billingPeriod)
             }
         }
         return rows.sortedWith(compareBy({ it.id }, { it.basePlanId })) to details
     }
     suspend fun products(): List<AplynaBillingProduct> = operations.withLock { mapped().first }
 
-    private suspend fun queryPurchases(): List<Purchase> {
+    private suspend fun queryPurchases(): List<Purchase> = queryPurchases(BillingClient.ProductType.SUBS) + queryPurchases(BillingClient.ProductType.INAPP)
+    private suspend fun queryPurchases(type: String): List<Purchase> {
         ready()
         return withContext(Dispatchers.Main.immediate) { withTimeout(60_000) { suspendCancellableCoroutine { continuation ->
-            play.queryPurchasesAsync(QueryPurchasesParams.newBuilder().setProductType(BillingClient.ProductType.SUBS).includeSuspendedSubscriptions(true).build()) { result, values ->
+            val params = QueryPurchasesParams.newBuilder().setProductType(type)
+            if (type == BillingClient.ProductType.SUBS) params.includeSuspendedSubscriptions(true)
+            play.queryPurchasesAsync(params.build()) { result, values ->
                 if (continuation.isActive) {
                     if (result.responseCode == BillingClient.BillingResponseCode.OK) continuation.resume(values.toList())
                     else continuation.resumeWithException(failure(result))
@@ -174,12 +189,16 @@ class AplynaBillingClient(
     }
     private fun tokens(): JSONObject = checkNotNull(state).getJSONObject("tokens")
     private suspend fun save() = withContext(Dispatchers.IO) { ensureOpen(); storage.write(checkNotNull(state)) }
-    private fun owns(value: Purchase, customer: JSONObject): Boolean = value.packageName == app.packageName &&
-        (value.accountIdentifiers?.obfuscatedAccountId == customer.getString("googleObfuscatedAccountId") ||
-            value.accountIdentifiers?.obfuscatedAccountId.isNullOrEmpty() && tokens().has(billingHash(value.purchaseToken)))
-    private suspend fun remember(value: Purchase) {
+    /** Purchases made before Aplyna carry no account ID: the server adopts them while no other customer owns them. */
+    private fun owns(value: Purchase, customer: JSONObject, claim: Boolean = false): Boolean = value.packageName == app.packageName &&
+        (claim || value.accountIdentifiers?.obfuscatedAccountId == customer.getString("googleObfuscatedAccountId") ||
+            value.accountIdentifiers?.obfuscatedAccountId.isNullOrEmpty())
+    private suspend fun remember(value: Purchase, catalog: List<BillingCatalogProduct>, claim: Boolean) {
         val values = tokens(); val key = billingHash(value.purchaseToken)
-        if (values.has(key)) return
+        if (values.has(key)) {
+            if (claim) { values.getJSONObject(key).remove("conflict"); save() }
+            return
+        }
         // Only verified, long-expired records may leave the bounded native history.
         val removable = values.keys().asSequence().filter { k ->
             val row = values.getJSONObject(k)
@@ -188,14 +207,29 @@ class AplynaBillingClient(
         }.toList()
         if (values.length() >= 64) removable.forEach(values::remove)
         if (values.length() >= 64) throw AplynaBillingException("APLYNA_BILLING_LIMIT", "Billing reconciliation has reached its retained purchase limit; no pending token was discarded.")
-        values.put(key, JSONObject().put("token", value.purchaseToken).put("verified", false))
+        val single = catalog.firstOrNull { it.oneTime && it.productId in value.products }
+        values.put(key, JSONObject().put("token", value.purchaseToken).put("verified", false).apply {
+            if (single != null) put("productId", single.productId).put("type", single.type)
+        })
         save() // Persist before verification/acknowledgement, so network failure is retryable.
     }
-    private suspend fun refreshToken(key: String): AplynaBillingCustomerInfo {
+    private suspend fun refreshToken(key: String, claim: Boolean = false): AplynaBillingCustomerInfo? {
         val saved = tokens().getJSONObject(key)
+        if (saved.optBoolean("conflict", false) && !claim) return null
         saved.put("lastAttemptAt", System.currentTimeMillis())
         save() // Failed reads also advance the bounded queue across relaunches.
-        val response = request("/purchases/google", JSONObject().put("environment", environment.value).put("purchaseToken", saved.getString("token")))
+        val body = JSONObject().put("environment", environment.value).put("purchaseToken", saved.getString("token"))
+        if (claim) body.put("claim", true)
+        val single = saved.nullableString("productId")
+        if (single != null) body.put("productType", "inapp").put("productId", single)
+        val response = try { request("/purchases/google", body) } catch (e: AplynaBillingException) {
+            // Another customer owns this purchase (for example another phone). Leave it
+            // there until the person restores purchases on this device.
+            if (e.code == "APLYNA_HTTP_409" && !claim && e.message?.contains("different customer") == true) {
+                saved.put("conflict", true); save(); return null
+            }
+            throw e
+        }
         val result = AplynaBillingCustomerInfo(response)
         if (result.customerId != identity().getString("id") || result.environment != environment.value)
             throw AplynaBillingException("APLYNA_BILLING_RESPONSE", "The verified purchase response has the wrong scope.")
@@ -203,16 +237,33 @@ class AplynaBillingClient(
         saved.put("verified", true).put("expiresAt", row?.nullableString("expiresAt") ?: JSONObject.NULL)
             .put("recentActive", row?.optBoolean("active", false) ?: false).put("lastVerifiedAt", System.currentTimeMillis())
         save()
+        if (saved.nullableString("type") == "consumable") {
+            // The server has recorded it, so Google may now let it be bought again.
+            consume(saved.getString("token"))
+            tokens().remove(key); save()
+        }
         return result
     }
-    private suspend fun reconcile(current: List<Purchase>, strictProduct: String? = null): AplynaBillingCustomerInfo {
+    private suspend fun consume(token: String) {
+        ready()
+        withContext(Dispatchers.Main.immediate) { withTimeout(60_000) { suspendCancellableCoroutine<Unit> { continuation ->
+            play.consumeAsync(ConsumeParams.newBuilder().setPurchaseToken(token).build()) { result, _ ->
+                if (continuation.isActive) {
+                    if (result.responseCode == BillingClient.BillingResponseCode.OK || result.responseCode == BillingClient.BillingResponseCode.ITEM_NOT_OWNED) continuation.resume(Unit)
+                    else continuation.resumeWithException(failure(result))
+                }
+            }
+        } } }
+    }
+    private suspend fun reconcile(current: List<Purchase>, strictProduct: String? = null, claim: Boolean = false): AplynaBillingCustomerInfo {
         val customer = identity()
-        val mapped = catalog().map { it.productId }.toSet()
+        val catalogProducts = catalog()
+        val mapped = catalogProducts.map { it.productId }.toSet()
         val completed = current.filter { it.purchaseState == Purchase.PurchaseState.PURCHASED && it.products.any(mapped::contains) }
         if (strictProduct != null && completed.any { strictProduct in it.products && !owns(it, customer) })
             throw AplynaBillingException("APLYNA_BILLING_CUSTOMER_CONFLICT", "The Google purchase belongs to a different billing customer.")
-        val owned = completed.filter { owns(it, customer) }
-        owned.forEach { remember(it) }
+        val owned = completed.filter { owns(it, customer, claim) }
+        owned.forEach { remember(it, catalogProducts, claim) }
         val currentKeys = owned.map { billingHash(it.purchaseToken) }.toSet()
         val now = System.currentTimeMillis()
         val expired = tokens().keys().asSequence().filter { key ->
@@ -227,15 +278,16 @@ class AplynaBillingClient(
         val required = if (strictProduct == null) emptySet() else owned.filter { strictProduct in it.products }.map { billingHash(it.purchaseToken) }.toSet()
         val work = billingReconciliationBatch(tokens(), currentKeys, required, now)
         var failure: Exception? = null
-        for (key in work) try { refreshToken(key) } catch (e: CancellationException) { throw e } catch (e: Exception) { if (failure == null) failure = e }
+        val claimed = if (claim) currentKeys else emptySet()
+        for (key in (work + claimed).distinct()) try { refreshToken(key, key in claimed) } catch (e: CancellationException) { throw e } catch (e: Exception) { if (failure == null) failure = e }
         if (failure != null) throw failure
         return info()
     }
 
     /** Refreshes active and retained tokens, including subscriptions no longer returned by Play. */
     suspend fun sync(): AplynaBillingCustomerInfo = operations.withLock { reconcile(queryPurchases()) }
-    /** Google restores its current account's purchases without granting another customer's token. */
-    suspend fun restore(): AplynaBillingCustomerInfo = sync()
+    /** Explicit restore: moves this Google account's purchases to this device's customer. */
+    suspend fun restore(): AplynaBillingCustomerInfo = operations.withLock { reconcile(queryPurchases(), claim = true) }
 
     suspend fun purchase(activity: Activity, productId: String, options: AplynaBillingPurchaseOptions = AplynaBillingPurchaseOptions()): AplynaBillingCustomerInfo {
         ensureOpen()
@@ -249,9 +301,19 @@ class AplynaBillingClient(
                 val matching = rows.filter { it.id == productId && (options.basePlanId == null || it.basePlanId == options.basePlanId) }
                 if (matching.size != 1) throw AplynaBillingException("APLYNA_BILLING_PRODUCT", "Choose one mapped product and base plan returned by products().")
                 val row = matching.single()
-                val chosen = if (options.offerToken != null) row.offers.singleOrNull { it.offerToken == options.offerToken }
-                    else row.offers.singleOrNull { it.offerId == null }
-                if (chosen == null) throw AplynaBillingException("APLYNA_BILLING_OFFER", "Choose an eligible offer returned by products(); no introductory offer is selected automatically.")
+                if (row.type != "subscription") {
+                    val single = BillingFlowParams.ProductDetailsParams.newBuilder().setProductDetails(checkNotNull(details[row.storeProductId])).build()
+                    val flow = BillingFlowParams.newBuilder().setObfuscatedAccountId(customer.getString("googleObfuscatedAccountId")).setProductDetailsParamsList(listOf(single)).build()
+                    return@withLock Triple(row.storeProductId, flow, tokens().keys().asSequence().toSet())
+                }
+                // Google only returns the offers this customer is eligible for, so a named offer that
+                // is no longer returned fails here instead of silently charging the full price.
+                val chosen = when {
+                    options.offerToken != null -> row.offers.singleOrNull { it.offerToken == options.offerToken }
+                    options.offerId != null -> row.offers.singleOrNull { it.offerId == options.offerId }
+                    else -> row.offers.singleOrNull { it.offerId == null }
+                }
+                if (chosen == null) throw AplynaBillingException("APLYNA_BILLING_OFFER", "Choose an eligible offer returned by products(); the requested offer is not available to this customer.")
                 if ((options.replacedProductId == null) != (options.replacementMode == null)) throw AplynaBillingException("APLYNA_ARGUMENTS", "A plan replacement requires both replacedProductId and replacementMode.")
                 val product = BillingFlowParams.ProductDetailsParams.newBuilder().setProductDetails(checkNotNull(details[row.storeProductId])).setOfferToken(chosen.offerToken)
                 val flow = BillingFlowParams.newBuilder().setObfuscatedAccountId(customer.getString("googleObfuscatedAccountId"))

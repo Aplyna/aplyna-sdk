@@ -104,6 +104,33 @@ class PurchasesTests {
         assertNull(current.weekly); assertNull(current["vip"]); assertNull(offerings["empty"]); assertEquals(1, offerings.all.size)
     }
 
+    @Test fun defaultOptionIsTheLongestFreeTrialThenTheCheapestIntroThenTheBasePlan() {
+        fun offer(id: String?, vararg phases: AplynaBillingPricingPhase, tags: List<String> = emptyList()) = AplynaBillingOffer("monthly", id, "token-${id ?: "base"}", phases.toList(), tags)
+        val full = phase("€10.99", "10990000", "P1M")
+        val base = offer(null, full)
+        fun product(vararg offers: AplynaBillingOffer) = StoreProduct.from(AplynaBillingProduct("subscription:monthly", "Premium", "€10.99", "subscription", "monthly", offers.toList()))
+
+        // Google returns only the offers this customer is eligible for. A plain purchase takes the free trial.
+        val trial = product(base, offer("intro", phase("€1.99", "1990000", "P1M"), full), offer("trial3", phase("Free", "0", "P3D"), full), offer("trial7", phase("Free", "0", "P1W"), full))
+        assertEquals("monthly:trial7", trial.defaultOption!!.id); assertEquals("trial7", trial.defaultOption!!.offerId); assertFalse(trial.defaultOption!!.isBasePlan)
+        assertEquals(Period(1, Period.Unit.WEEK, "P1W"), trial.freeTrialPeriod); assertEquals(0L, trial.defaultOption!!.freePhase!!.price.amountMicros)
+        assertEquals(10990000L, trial.defaultOption!!.fullPricePhase!!.price.amountMicros); assertNull(trial.defaultOption!!.introPhase)
+        assertEquals(listOf("monthly", "monthly:intro", "monthly:trial3", "monthly:trial7"), trial.subscriptionOptions.map { it.id })
+        // The regular price stays the base plan's price.
+        assertEquals(10990000L, trial.price.amountMicros)
+
+        val intro = product(base, offer("intro5", phase("€5.99", "5990000", "P1M"), full), offer("intro2", phase("€1.99", "1990000", "P1M"), full))
+        assertEquals("monthly:intro2", intro.defaultOption!!.id); assertNull(intro.freeTrialPeriod); assertEquals(1990000L, intro.introductoryPrice!!.amountMicros)
+
+        // A customer who already used the trial only gets the base plan back from Google.
+        val used = product(base)
+        assertEquals("monthly", used.defaultOption!!.id); assertTrue(used.defaultOption!!.isBasePlan); assertNull(used.defaultOption!!.offerId); assertNull(used.freeTrialPeriod)
+
+        // Offers reserved for win-back or support are never picked automatically.
+        val reserved = product(base, offer("winback", phase("Free", "0", "P1M"), full, tags = listOf("aplyna-ignore-offer")), offer("support", phase("Free", "0", "P1M"), full, tags = listOf("rc-ignore-offer")))
+        assertEquals("monthly", reserved.defaultOption!!.id); assertNull(reserved.freeTrialPeriod); assertEquals(3, reserved.subscriptionOptions.size)
+    }
+
     @Test fun noConfiguredOfferingsGivesEmptyOfferingsWithNoCurrent() {
         val offerings = Offerings.assemble(JSONObject("""{"project_id":"p","revision":1,"current":null,"offerings":[]}"""), listOf(monthly))
         assertNull(offerings.current); assertTrue(offerings.all.isEmpty())
@@ -171,6 +198,27 @@ class PurchasesBridgeTests {
         val encoded = monthly.getJSONObject("product")
         assertEquals("€10.99", encoded.getString("priceString")); assertEquals(10.99, encoded.getDouble("price"), 0.0001); assertEquals("P1M", encoded.getString("subscriptionPeriod"))
         assertEquals("WEEK", encoded.getJSONObject("introPrice").getString("periodUnit"))
+        assertTrue(encoded.isNull("defaultOption")); assertEquals(0, encoded.getJSONArray("subscriptionOptions").length())
+    }
+
+    @Test fun hybridJsonCarriesGoogleSubscriptionOptions() {
+        val full = AplynaBillingPricingPhase("€39.99", "39990000", "EUR", "P6M", 0, 1)
+        val product = StoreProduct.from(AplynaBillingProduct("pro:six-months", "Pro", "€39.99", "pro", "six-months", listOf(
+            AplynaBillingOffer("six-months", null, "token-base", listOf(full), emptyList()),
+            AplynaBillingOffer("six-months", "trial-7d", "token-trial", listOf(AplynaBillingPricingPhase("Free", "0", "EUR", "P1W", 1, 2), full), listOf("trial")))))
+        val encoded = PurchasesBridge.json(product)
+        val option = encoded.getJSONObject("defaultOption")
+        assertEquals("six-months:trial-7d", option.getString("id")); assertEquals("pro:six-months", option.getString("storeProductId")); assertEquals("pro", option.getString("productId"))
+        assertFalse(option.getBoolean("isBasePlan")); assertEquals("trial", option.getJSONArray("tags").getString(0))
+        val free = option.getJSONObject("freePhase")
+        assertEquals(0L, free.getJSONObject("price").getLong("amountMicros")); assertEquals("P1W", free.getJSONObject("billingPeriod").getString("iso8601"))
+        assertEquals(1, free.getInt("billingCycleCount")); assertEquals("FREE_TRIAL", free.getString("offerPaymentMode")); assertEquals("FINITE_RECURRING", free.getString("recurrenceMode"))
+        val regular = option.getJSONObject("fullPricePhase")
+        assertEquals(39990000L, regular.getJSONObject("price").getLong("amountMicros")); assertEquals("€39.99", regular.getJSONObject("price").getString("formatted"))
+        assertEquals("EUR", regular.getJSONObject("price").getString("currencyCode")); assertTrue(regular.isNull("billingCycleCount")); assertEquals("INFINITE_RECURRING", regular.getString("recurrenceMode"))
+        assertTrue(option.isNull("introPhase")); assertEquals("P6M", option.getJSONObject("billingPeriod").getString("iso8601"))
+        assertEquals(listOf("six-months", "six-months:trial-7d"), (0 until 2).map { encoded.getJSONArray("subscriptionOptions").getJSONObject(it).getString("id") })
+        assertEquals("P1W", encoded.getJSONObject("introPrice").getString("period"))
     }
 
     @Test fun bridgeErrorsCarryNumericCodeAndUserCancelled() {

@@ -100,6 +100,31 @@ export type PurchasesIntroPrice = {
   periodUnit: "DAY" | "WEEK" | "MONTH" | "YEAR" | "UNKNOWN";
   periodNumberOfUnits: number;
 };
+/** One step of a Google Play offer: a free trial, an introductory price or the regular price. */
+export type PricingPhase = {
+  billingPeriod: { unit: "DAY" | "WEEK" | "MONTH" | "YEAR" | "UNKNOWN"; value: number; iso8601: string };
+  recurrenceMode: "INFINITE_RECURRING" | "FINITE_RECURRING" | "NON_RECURRING" | "UNKNOWN";
+  billingCycleCount: number | null;
+  price: { formatted: string; amountMicros: number; currencyCode: string };
+  offerPaymentMode: "FREE_TRIAL" | "SINGLE_PAYMENT" | "DISCOUNTED_RECURRING_PAYMENT" | null;
+};
+/**
+ * Android only: a base plan or one of its offers, as Google Play returned it for this customer.
+ * Same fields as react-native-purchases; `id` is `basePlanId` or `basePlanId:offerId`.
+ */
+export type SubscriptionOption = {
+  id: string;
+  storeProductId: string;
+  productId: string;
+  pricingPhases: PricingPhase[];
+  tags: string[];
+  isBasePlan: boolean;
+  billingPeriod: PricingPhase["billingPeriod"] | null;
+  isPrepaid: boolean;
+  fullPricePhase: PricingPhase | null;
+  freePhase: PricingPhase | null;
+  introPhase: PricingPhase | null;
+};
 export type PurchasesStoreProduct = {
   identifier: string;
   title: string;
@@ -110,6 +135,10 @@ export type PurchasesStoreProduct = {
   productCategory: "SUBSCRIPTION" | "NON_SUBSCRIPTION";
   subscriptionPeriod: string | null;
   introPrice: PurchasesIntroPrice | null;
+  /** Android only: every base plan and offer Google Play returned for this customer. */
+  subscriptionOptions?: SubscriptionOption[] | null;
+  /** Android only: what `purchasePackage` buys, the free trial or introductory offer when eligible. */
+  defaultOption?: SubscriptionOption | null;
 };
 export type PurchasesPackage = {
   identifier: string;
@@ -215,7 +244,7 @@ export function createPurchases(bridge: NativeBridge, onForeground?: (refresh: (
     return info;
   }
   const info = (method: string, args?: Record<string, unknown>) => invoke<CustomerInfo>(method, args).then(publish);
-  const purchase = (identifier: string, options: { oldProductIdentifier?: string; googleReplacementMode?: string } = {}) =>
+  const purchase = (identifier: string, options: { oldProductIdentifier?: string; googleReplacementMode?: string; optionIdentifier?: string } = {}) =>
     invoke<MakePurchaseResult>("purchaseProduct", { productIdentifier: identifier, ...options }).then((result) => {
       publish(result.customerInfo);
       return result;
@@ -248,6 +277,12 @@ export function createPurchases(bridge: NativeBridge, onForeground?: (refresh: (
       purchase(aPackage.product.identifier, options),
     purchaseStoreProduct: (product: PurchasesStoreProduct, options?: { oldProductIdentifier?: string; googleReplacementMode?: string }) =>
       purchase(product.identifier, options),
+    /**
+     * Android only: buys exactly this base plan or offer. Rejects with
+     * PRODUCT_NOT_AVAILABLE_FOR_PURCHASE_ERROR when Google Play no longer offers it to this customer.
+     */
+    purchaseSubscriptionOption: (option: SubscriptionOption, options?: { oldProductIdentifier?: string; googleReplacementMode?: string }) =>
+      purchase(option.storeProductId, { ...options, optionIdentifier: option.id }),
     getCustomerInfo: () => info("getCustomerInfo"),
     restorePurchases: () => info("restorePurchases"),
     syncPurchases: async (): Promise<void> => { await info("syncPurchases"); },

@@ -142,6 +142,25 @@ export function createAplyna(bridge: NativeBridge) {
     async refreshTrackingAuthorizationStatus(): Promise<void> {
       await invoke("refreshTrackingAuthorizationStatus");
     },
+    /**
+     * Report the identifiers Meta uses to match this customer's verified
+     * purchases to its ads (Integrations → Meta Conversions API). Pass the
+     * billing App User ID, the Meta SDK anonymous ID and, when the user allows
+     * tracking, the IDFA or Google advertising ID your app read. Aplyna never
+     * reads an advertising ID or shows the tracking prompt. Call after consent,
+     * again once the iOS tracking prompt is answered, then flush.
+     */
+    async setMetaAttribution(options: {
+      appUserId: string;
+      anonymousId?: string | null;
+      advertisingId?: string | null;
+    }): Promise<void> {
+      await invoke("setMetaAttribution", {
+        appUserId: options.appUserId,
+        anonymousId: options.anonymousId || null,
+        advertisingId: options.advertisingId || null,
+      });
+    },
     async track(name: string, options: TrackOptions = {}): Promise<void> {
       await invoke("track", { ...options, name });
     },

@@ -47,15 +47,19 @@ interface PurchaseCallback { fun onCompleted(storeTransaction: StoreTransaction,
 interface LogInCallback { fun onReceived(customerInfo: CustomerInfo, created: Boolean); fun onError(error: PurchasesError) }
 
 /** Purchase request with the same builder as RevenueCat's. */
-class PurchaseParams private constructor(val activity: Activity, val product: StoreProduct, val oldProductId: String?, val googleReplacementMode: GoogleReplacementMode?) {
+class PurchaseParams private constructor(val activity: Activity, val product: StoreProduct, val oldProductId: String?, val googleReplacementMode: GoogleReplacementMode?, val subscriptionOption: SubscriptionOption?) {
+    /** A product or package buys its default option: the free trial or introductory offer when the customer is eligible. */
     class Builder(private val activity: Activity, private val product: StoreProduct) {
         constructor(activity: Activity, packageToPurchase: Package) : this(activity, packageToPurchase.product)
+        private var option: SubscriptionOption? = product.defaultOption
+        /** Buys exactly this base plan or offer of the product instead of its default option. */
+        fun subscriptionOption(option: SubscriptionOption) = apply { this.option = option }
         private var oldProductId: String? = null
         private var mode: GoogleReplacementMode? = null
         /** The subscription being replaced, for upgrades and downgrades. */
         fun oldProductId(id: String) = apply { oldProductId = id }
         fun googleReplacementMode(mode: GoogleReplacementMode) = apply { this.mode = mode }
-        fun build() = PurchaseParams(activity, product, oldProductId, mode)
+        fun build() = PurchaseParams(activity, product, oldProductId, mode, option)
     }
 }
 
@@ -136,7 +140,8 @@ class Purchases private constructor(private val configuration: PurchasesConfigur
         try {
             runCatching { flushAttributes() }
             val info = client.purchase(purchaseParams.activity, purchaseParams.product.id,
-                AplynaBillingPurchaseOptions(replacedProductId = purchaseParams.oldProductId, replacementMode = purchaseParams.googleReplacementMode?.aplyna))
+                AplynaBillingPurchaseOptions(replacedProductId = purchaseParams.oldProductId, replacementMode = purchaseParams.googleReplacementMode?.aplyna,
+                    offerId = purchaseParams.subscriptionOption?.offerId))
             return PurchaseResult(StoreTransaction(listOf(purchaseParams.product.productId), System.currentTimeMillis()), publish(info))
         } catch (error: Throwable) {
             val mapped = PurchasesError.from(error)

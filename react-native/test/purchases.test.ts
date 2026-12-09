@@ -69,6 +69,31 @@ test("offerings, purchase and customer info keep the react-native-purchases shap
   assert.deepEqual(calls.at(-1), { method: "purchases.logIn", args: { appUserID: "user_2" } });
 });
 
+test("a Google subscription option is bought by its identifier; a package buys the default option", async () => {
+  const phase = (micros: number, period: string, cycles: number | null) => ({
+    billingPeriod: { unit: "WEEK", value: 1, iso8601: period }, recurrenceMode: cycles ? "FINITE_RECURRING" : "INFINITE_RECURRING", billingCycleCount: cycles,
+    price: { formatted: micros ? "39,99 €" : "Free", amountMicros: micros, currencyCode: "EUR" }, offerPaymentMode: micros ? null : "FREE_TRIAL",
+  });
+  const trial = {
+    id: "six-months:trial-7d", storeProductId: "pro:six-months", productId: "pro", pricingPhases: [phase(0, "P1W", 1), phase(39990000, "P6M", null)], tags: [], isBasePlan: false,
+    billingPeriod: { unit: "MONTH", value: 6, iso8601: "P6M" }, isPrepaid: false, fullPricePhase: phase(39990000, "P6M", null), freePhase: phase(0, "P1W", 1), introPhase: null,
+  };
+  const sixMonth = pack("$rc_six_month", "SIX_MONTH", "pro:six-months");
+  Object.assign(sixMonth.product, { defaultOption: trial, subscriptionOptions: [trial] });
+  const offering = { identifier: "default", serverDescription: "", metadata: {}, availablePackages: [sixMonth], sixMonth };
+  const { purchases, calls } = harness((method) =>
+    method === "purchases.getOfferings" ? { all: { default: offering }, current: offering } : { customerInfo: customerInfo(), productIdentifier: "pro:six-months" });
+  purchases.configure({ apiKey: "aplyna_android_key" });
+  const found = (await purchases.getOfferings()).current!.sixMonth!;
+  assert.equal(found.product.defaultOption?.freePhase?.price.amountMicros, 0);
+  assert.equal(found.product.defaultOption?.fullPricePhase?.price.formatted, "39,99 €");
+  await purchases.purchasePackage(found);
+  // No option: the native side buys the default one, the free trial when the customer is eligible.
+  assert.deepEqual(calls.at(-1), { method: "purchases.purchaseProduct", args: { productIdentifier: "pro:six-months" } });
+  await purchases.purchaseSubscriptionOption(found.product.defaultOption!);
+  assert.deepEqual(calls.at(-1), { method: "purchases.purchaseProduct", args: { productIdentifier: "pro:six-months", optionIdentifier: "six-months:trial-7d" } });
+});
+
 test("listeners fire once per change, on foreground refresh too", async () => {
   let active = true;
   const { purchases, resume } = harness(() => customerInfo(active));

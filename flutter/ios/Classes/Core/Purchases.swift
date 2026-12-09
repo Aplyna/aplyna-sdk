@@ -224,6 +224,7 @@ actor PurchasesCore {
     private var listeners: [UUID: @Sendable (CustomerInfo) -> Void] = [:]
     private var delegateUpdate: (@Sendable (CustomerInfo) -> Void)?
     private var pending: [String: Pending]
+    private var knownProducts: [String: StoreProduct] = [:]
     private struct Pending: Codable { let value: String?; let updatedAt: Date }
 
     init(configuration: Configuration, appUserID: String) {
@@ -279,6 +280,9 @@ actor PurchasesCore {
             let catalog = try await client.offeringsCatalog(projectID: configuration.projectID)
             let identifiers = Array(Set(catalog.offerings.flatMap(\.packages).flatMap(\.products).filter { $0.store == "apple" }.map(\.identifier)))
             let products = try await client.storeProducts(for: identifiers)
+            for product in products { knownProducts[product.id] = StoreProduct(sk2Product: product) }
+            // A paywall is about to show these: read what checkout needs now, not at the tap.
+            Task { await client.prepareForPurchase() }
             let assembled = Offerings.assemble(catalog: catalog, products: Dictionary(products.map { ($0.id, StoreProduct(sk2Product: $0)) }, uniquingKeysWith: { first, _ in first }))
             if !identifiers.isEmpty && products.isEmpty {
                 throw PurchasesErrors.make(.configurationError, "None of the products registered in the Aplyna catalog could be fetched from the App Store.")
@@ -294,15 +298,23 @@ actor PurchasesCore {
     }
 
     func products(_ identifiers: [String]) async throws -> [StoreProduct] {
-        try await connected().storeProducts(for: identifiers).map { StoreProduct(sk2Product: $0) }
+        let products = try await connected().storeProducts(for: identifiers).map { StoreProduct(sk2Product: $0) }
+        for product in products { knownProducts[product.productIdentifier] = product }
+        return products
+    }
+    /// The store product already loaded with the offerings or an earlier request, otherwise read from the store.
+    func product(_ identifier: String) async -> StoreProduct? {
+        if let known = knownProducts[identifier] { return known }
+        return (try? await products([identifier]))?.first
     }
 
     func purchase(_ product: StoreProduct) async throws -> PurchaseResultData {
         guard AppStore.canMakePayments else { throw PurchasesErrors.make(.purchaseNotAllowedError) }
         guard let native = product.sk2Product else { throw PurchasesErrors.make(.productNotAvailableForPurchaseError) }
         let client = try await connected()
-        _ = try? await flushAttributes()
-        let info = try await client.purchase(native)
+        // Waiting attributes travel while the store sheet is open, and are sent before the purchase is submitted.
+        let attributes = Task { _ = try? await self.flushAttributes() }
+        let info = try await client.purchase(native, beforeSubmit: { await attributes.value })
         publish(info)
         var transaction: StoreTransaction?
         if case .verified(let value)? = await Transaction.latest(for: native.id) {

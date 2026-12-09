@@ -30,9 +30,22 @@ private fun deviceMetadata(context: Context): Map<String, String> {
         locale(Resources.getSystem())?.let { put("device_locale", it) }
         put("os_version", Build.VERSION.RELEASE)
         runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }.getOrNull()?.let { put("app_version", it) }
-        put("sdk_version", "1.0.0")
+        put("sdk_version", "1.0.2")
     }
 }
+
+/** Device facts Meta's app events expect. No advertising ID or Android ID is read here. */
+@Suppress("DEPRECATION")
+private fun metaDevice(context: Context?): Map<String, String> = buildMap {
+    Build.VERSION.RELEASE?.let { put("os_version", it) }
+    Build.MODEL?.let { put("device_model", it) }
+    put("locale", Locale.getDefault().toLanguageTag())
+    put("timezone", TimeZone.getDefault().id)
+    context?.let { app -> runCatching { app.packageManager.getPackageInfo(app.packageName, 0) }.getOrNull() }?.let { info ->
+        info.versionName?.let { put("app_version", it) }
+        put("app_build", (if (Build.VERSION.SDK_INT >= 28) info.longVersionCode else info.versionCode.toLong()).toString())
+    }
+}.filterValues { it.isNotBlank() && it.length <= 40 }
 
 /** Code-first pilot SDK. Call networking methods on an IO/background dispatcher. */
 class AplynaClient(
@@ -41,7 +54,8 @@ class AplynaClient(
     private val installationId: String,
     storageDirectory: File,
     context: Context? = null,
-    private val deviceMetadataProvider: () -> Map<String, String>? = { context?.let(::deviceMetadata) }
+    private val deviceMetadataProvider: () -> Map<String, String>? = { context?.let(::deviceMetadata) },
+    private val metaDeviceProvider: () -> Map<String, String> = { metaDevice(context) }
 ) {
     private val sessionId = UUID.randomUUID().toString()
     private val directory = File(storageDirectory, "aplyna/" + hash(baseUrl + apiKey + installationId))
@@ -83,6 +97,30 @@ class AplynaClient(
         require(language == null || language.length <= 80 && language.matches(Regex("^[a-zA-Z]{2,8}([-_][a-zA-Z0-9]{1,8})*$"))) { "Use a language tag" }
         appLanguageOverride = language?.replace('_', '-')
         refreshDeviceMetadata()
+    }
+    /**
+     * Reports the identifiers Meta uses to match this customer's verified purchases to its ads
+     * (Integrations → Meta Conversions API). [appUserId] is the billing App User ID, [anonymousId]
+     * the Meta SDK's AppEventsLogger.getAnonymousAppDeviceGUID(context) and [advertisingId] the
+     * Google advertising ID your app read while ad tracking is not limited. Aplyna never reads an
+     * advertising ID. Call after consent and when the billing user changes, then flush().
+     * Nothing is queued without a usable identifier.
+     */
+    @Synchronized fun setMetaAttribution(appUserId: String, anonymousId: String? = null, advertisingId: String? = null) {
+        check(consent) { "Explicit consent is required" }
+        require(appUserId.isNotEmpty() && appUserId.length <= 500 && appUserId.none { it.code < 32 || it.code == 127 }) { "Use the billing App User ID" }
+        require(anonymousId == null || anonymousId.matches(Regex("^[A-Za-z0-9_-]{8,128}$"))) { "Use the Meta SDK anonymous ID" }
+        require(advertisingId == null || advertisingId.matches(Regex("^[A-Fa-f0-9]{8}(-[A-Fa-f0-9]{4}){3}-[A-Fa-f0-9]{12}$"))) { "Use the advertising ID in its UUID form" }
+        // An advertising ID of zeros means ad tracking is limited: it is never reported.
+        val advertising = advertisingId?.takeUnless { id -> id.all { it == '0' || it == '-' } }
+        if (anonymousId == null && advertising == null) return
+        val properties = buildMap {
+            putAll(metaDeviceProvider())
+            put("app_user_id", appUserId)
+            anonymousId?.let { put("anon_id", it) }
+            advertising?.let { put("advertising_id", it) }
+        }
+        track("meta_identity", properties = properties)
     }
     @Synchronized fun pendingEventCount(): Int = queue.length()
     @Synchronized fun track(name: String, flowId: String? = null, stepId: String? = null, assignment: AplynaAssignment? = null, properties: Map<String, String> = emptyMap()) {

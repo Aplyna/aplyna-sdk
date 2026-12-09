@@ -15,8 +15,11 @@ class AplynaBillingBridge(private val context: Context) : AutoCloseable {
         if (argumentsJSON.toByteArray(Charsets.UTF_8).size > 262144) throw AplynaBillingException("APLYNA_ARGUMENTS", "Billing arguments exceed 256 KB.")
         val args = JSONObject(argumentsJSON)
         if (method == "billing.configure") return configuration.withLock {
-            val environment = AplynaBillingEnvironment.values().singleOrNull { it.value == args.getString("environment") }
-                ?: throw AplynaBillingException("APLYNA_ARGUMENTS", "Use sandbox or production billing.")
+            // Google does not expose a test install before checkout: "automatic" is
+            // production unless the app declares a Play license tester.
+            val requested = args.getString("environment").let { if (it == "automatic") (if (args.optBoolean("googlePlayLicenseTester", false)) "sandbox" else "production") else it }
+            val environment = AplynaBillingEnvironment.values().singleOrNull { it.value == requested }
+                ?: throw AplynaBillingException("APLYNA_ARGUMENTS", "Use sandbox, production or automatic billing.")
             val sandboxOnly = args.opt("sandboxOnly") as? Boolean ?: throw AplynaBillingException("APLYNA_ARGUMENTS", "sandboxOnly must be a boolean.")
             if (args.has("googlePlayLicenseTester") && args.opt("googlePlayLicenseTester") !is Boolean) throw AplynaBillingException("APLYNA_ARGUMENTS", "googlePlayLicenseTester must be a boolean.")
             client?.close(); client = null
@@ -27,6 +30,7 @@ class AplynaBillingBridge(private val context: Context) : AutoCloseable {
         return when (method) {
             "billing.products" -> JSONArray(configured.products().map { it.json() }).toString()
             "billing.customerInfo" -> configured.customerInfo().json.toString()
+            "billing.serverCredential" -> configured.serverCredential().toString()
             "billing.sync" -> configured.sync().json.toString()
             "billing.restore" -> configured.restore().json.toString()
             "billing.purchase" -> {

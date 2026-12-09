@@ -48,7 +48,14 @@ class PurchasesBridge(private val context: Context) {
                 val identifier = args.nullableString("productIdentifier")
                 val product = purchases.awaitOfferings().all.values.flatMap { it.availablePackages }.map { it.product }.firstOrNull { it.id == identifier }
                     ?: throw PurchasesException(PurchasesError(PurchasesErrorCode.ProductNotAvailableForPurchaseError))
-                val builder = PurchaseParams.Builder(activity ?: throw PurchasesException(PurchasesError(PurchasesErrorCode.PurchaseInvalidError, "Purchases need the attached foreground Activity.")), product)
+                val host = activity ?: throw PurchasesException(PurchasesError(PurchasesErrorCode.PurchaseInvalidError, "Purchases need the attached foreground Activity."))
+                // Without an option the default one is bought: the free trial or introductory offer when eligible.
+                val option = args.nullableString("optionIdentifier")?.let { wanted ->
+                    product.subscriptionOptions.firstOrNull { it.id == wanted }
+                        ?: throw PurchasesException(PurchasesError(PurchasesErrorCode.ProductNotAvailableForPurchaseError, "This subscription option is not available to this customer."))
+                }
+                val builder = PurchaseParams.Builder(host, product)
+                option?.let(builder::subscriptionOption)
                 args.nullableString("oldProductIdentifier")?.let(builder::oldProductId)
                 args.nullableString("googleReplacementMode")?.let { value -> GoogleReplacementMode.values().firstOrNull { it.name == value }?.let(builder::googleReplacementMode) }
                 val result = purchases.awaitPurchase(builder.build())
@@ -89,6 +96,20 @@ class PurchasesBridge(private val context: Context) {
                 .put("allExpirationDates", JSONObject().apply { info.allExpirationDatesByProduct.forEach { (key, value) -> put(key, optional(value)) } })
         }
 
+        private fun json(period: Period): JSONObject = JSONObject().put("unit", period.unit.name).put("value", period.value).put("iso8601", period.iso8601)
+        private fun json(phase: PricingPhase?): Any = phase?.let {
+            JSONObject().put("billingPeriod", json(it.billingPeriod)).put("recurrenceMode", it.recurrenceMode.name).put("billingCycleCount", it.billingCycleCount ?: JSONObject.NULL)
+                .put("price", JSONObject().put("formatted", it.price.formatted).put("amountMicros", it.price.amountMicros).put("currencyCode", it.price.currencyCode))
+                .put("offerPaymentMode", when { it.price.amountMicros == 0L -> "FREE_TRIAL"; it.billingCycleCount == 1 -> "SINGLE_PAYMENT"; else -> "DISCOUNTED_RECURRING_PAYMENT" })
+        } ?: JSONObject.NULL
+
+        /** Same fields as react-native-purchases' SubscriptionOption. */
+        internal fun json(option: SubscriptionOption, product: StoreProduct): JSONObject = JSONObject()
+            .put("id", option.id).put("storeProductId", product.id).put("productId", product.productId)
+            .put("pricingPhases", JSONArray(option.pricingPhases.map { json(it) })).put("tags", JSONArray(option.tags)).put("isBasePlan", option.isBasePlan)
+            .put("billingPeriod", option.billingPeriod?.let { json(it) } ?: JSONObject.NULL).put("isPrepaid", option.isPrepaid)
+            .put("fullPricePhase", json(option.fullPricePhase)).put("freePhase", json(option.freePhase)).put("introPhase", json(option.introPhase))
+
         internal fun json(product: StoreProduct): JSONObject {
             val intro: Any = product.freeTrialPeriod?.let {
                 JSONObject().put("price", 0).put("priceString", "Free").put("period", it.iso8601).put("cycles", 1).put("periodUnit", it.unit.name).put("periodNumberOfUnits", it.value)
@@ -97,6 +118,8 @@ class PurchasesBridge(private val context: Context) {
                 .put("price", product.price.amountMicros / 1_000_000.0).put("priceString", product.price.formatted).put("currencyCode", product.price.currencyCode)
                 .put("productCategory", "SUBSCRIPTION").put("subscriptionPeriod", product.period?.iso8601 ?: JSONObject.NULL).put("introPrice", intro)
                 .put("subscriptionGroupIdentifier", JSONObject.NULL).put("productId", product.productId).put("basePlanId", product.basePlanId ?: JSONObject.NULL)
+                .put("subscriptionOptions", JSONArray(product.subscriptionOptions.map { json(it, product) }))
+                .put("defaultOption", product.defaultOption?.let { json(it, product) } ?: JSONObject.NULL)
         }
 
         internal fun json(pack: Package): JSONObject = JSONObject().put("identifier", pack.identifier).put("packageType", pack.packageType.name).put("product", json(pack.product))

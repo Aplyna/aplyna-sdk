@@ -81,7 +81,7 @@ private struct BillingIdentity: Codable, Sendable {
     let customerToken: String
     let appAccountToken: UUID
 }
-private struct BillingProducts: Decodable {
+struct BillingProducts: Decodable {
     struct Entry: Decodable { let identifier: String; let provider: String; let type: String; let entitlements: [String] }
     let products: [Entry]
 }
@@ -93,7 +93,18 @@ public struct AplynaOfferingsCatalog: Decodable, Sendable {
     public let current: String?
     public let offerings: [Offering]
 }
-/// Pilot purchase client. Point gatewayURL at https://your-saas/api/billing.
+/// The server's product mapping, reused for a few minutes so checkout opens
+/// without a network read. The server still verifies every purchase itself.
+struct BillingMappingCache {
+    static let lifetime: TimeInterval = 300
+    private var stored: (entries: [BillingProducts.Entry], at: Date)?
+    /// The stored mapping while it is recent enough, otherwise nil.
+    func entries(now: Date = Date()) -> [BillingProducts.Entry]? {
+        guard let stored, now >= stored.at, now.timeIntervalSince(stored.at) < Self.lifetime else { return nil }
+        return stored.entries
+    }
+    mutating func store(_ entries: [BillingProducts.Entry], now: Date = Date()) { stored = (entries, now) }
+}
 /// Preserve the Keychain identity; cross-device login/migration is separate.
 public actor AplynaBillingClient {
     private let gatewayURL: URL
@@ -110,6 +121,8 @@ public actor AplynaBillingClient {
     private var reconcilingRevocations = false
     private var acknowledgedRevocations = Set<String>()
     private var cached: AplynaCustomerInfo?
+    private var verifiedEnvironment: String?
+    private var mapping = BillingMappingCache()
     private var revocationAcknowledgementOrder: [String] = []
     public init(gatewayURL: URL, sdkKey: String, environment: AplynaBillingEnvironment, sandboxOnly: Bool = false, session: URLSession = .shared) throws {
         guard gatewayURL.host != nil, gatewayURL.user == nil, gatewayURL.password == nil, gatewayURL.query == nil, gatewayURL.fragment == nil,
@@ -119,6 +132,14 @@ public actor AplynaBillingClient {
         self.sandboxOnly = sandboxOnly
         self.keychainAccount = "\(gatewayURL.absoluteString)|\(Bundle.main.bundleIdentifier ?? "app")|\(environment.rawValue)"
     }
+    /// Lets the app's own backend read this customer's verified info from the
+    /// Aplyna gateway (`GET /v1/customers/{id}` with the SDK key and
+    /// `X-Aplyna-Customer-Token`). Send it only over HTTPS to your own server.
+    public func serverCredential() async throws -> (customerId: String, customerToken: String, environment: String) {
+        let customer = try await customerIdentity()
+        return (customer.id.uuidString.lowercased(), customer.customerToken, environment.rawValue)
+    }
+
     public func customerInfo() async throws -> AplynaCustomerInfo {
         let customer = try await customerIdentity()
         let info: AplynaCustomerInfo = try await request(path: "v1/customers/\(customer.id.uuidString.lowercased())", customer: customer)
@@ -163,7 +184,10 @@ public actor AplynaBillingClient {
         let _: [String: Int] = try await request(path: "v1/customers/\(customer.id.uuidString.lowercased())/attributes", method: "POST", body: payload, customer: customer)
     }
     /// Checks StoreKit's verified app transaction before any purchase UI opens.
-    public func storeEnvironment() async throws -> String {
+    public func storeEnvironment() async throws -> String { try await Self.detectStoreEnvironment() }
+    /// The App Store environment this install runs in: production for App Store
+    /// installs, sandbox for TestFlight, development and App Review.
+    public static func detectStoreEnvironment() async throws -> String {
         guard case .verified(let app) = try await AppTransaction.shared else { throw AplynaBillingError.unverifiedPurchase }
         return app.environment.rawValue.lowercased()
     }
@@ -172,26 +196,71 @@ public actor AplynaBillingClient {
         return transaction.environment.rawValue.lowercased() == environment.rawValue && transaction.appAccountToken == customer.appAccountToken
     }
     private func requireStoreEnvironment() async throws {
-        let actual = try await storeEnvironment()
+        // An install's store environment cannot change while it runs: one verified read serves every later check.
+        let actual: String
+        if let verifiedEnvironment { actual = verifiedEnvironment } else {
+            do { actual = try await storeEnvironment(); verifiedEnvironment = actual }
+            catch AplynaBillingError.unverifiedPurchase { throw AplynaBillingError.unverifiedPurchase }
+            catch {
+                // Apple could not deliver the app transaction: a development build with no sandbox
+                // account signed in, or an App Store outage. Checkout stays possible; the next call asks Apple again.
+                guard let assumed = Self.assumedStoreEnvironment(receiptName: Bundle.main.appStoreReceiptURL?.lastPathComponent, sandboxOnly: sandboxOnly) else { throw error }
+                actual = assumed
+            }
+        }
         guard actual == environment.rawValue, !sandboxOnly || actual == "sandbox" else { throw AplynaBillingError.environmentMismatch }
+    }
+    /// The environment to assume when Apple returns no app transaction at all. The receipt
+    /// file name decides, as it does when `Purchases` creates this client; the purchased
+    /// transaction's own signed environment is still checked before it is sent, and again by
+    /// the server. A sandbox-only client never assumes: it needs Apple's verified answer.
+    static func assumedStoreEnvironment(receiptName: String?, sandboxOnly: Bool) -> String? {
+        sandboxOnly ? nil : receiptName == "sandboxReceipt" ? "sandbox" : "production"
+    }
+    /// Which products the server maps to entitlements. `fresh` always reads the server.
+    private func productMapping(customer: BillingIdentity, fresh: Bool = false) async throws -> [BillingProducts.Entry] {
+        if !fresh, let entries = mapping.entries() { return entries }
+        let catalog: BillingProducts = try await request(path: "v1/customers/\(customer.id.uuidString.lowercased())/products", customer: customer)
+        mapping.store(catalog.products)
+        return catalog.products
+    }
+    /// Reads what checkout needs before the customer taps (billing customer, store
+    /// environment, product mapping), so the store sheet opens without waiting on
+    /// the network. Call it when a paywall appears. Failures are ignored: `purchase`
+    /// reads whatever is still missing.
+    public func prepareForPurchase() async {
+        try? await requireStoreEnvironment()
+        guard let customer = try? await customerIdentity() else { return }
+        _ = try? await productMapping(customer: customer)
+    }
+    /// Subscriptions and lifetime items grant entitlements; consumables are recorded purchases.
+    private static func purchasable(_ entry: BillingProducts.Entry) -> Bool {
+        entry.provider == "apple" && (entry.type == "consumable" || !entry.entitlements.isEmpty)
     }
     public func mappedProducts() async throws -> [Product] {
         let customer = try await customerIdentity()
-        let catalog: BillingProducts = try await request(path: "v1/customers/\(customer.id.uuidString.lowercased())/products", customer: customer)
-        let identifiers = catalog.products.filter { $0.provider == "apple" && $0.type != "consumable" && !$0.entitlements.isEmpty }.map(\.identifier)
+        let identifiers = try await productMapping(customer: customer, fresh: true).filter(Self.purchasable).map(\.identifier)
         guard identifiers.count <= 100 else { throw AplynaBillingError.invalidResponse }
         return try await Product.products(for: identifiers).sorted { $0.id < $1.id }
     }
-    public func purchase(_ product: Product) async throws -> AplynaCustomerInfo {
+    /// `beforeSubmit` runs after the store confirmed the purchase and before it is sent
+    /// to the server, for work that may overlap the store sheet instead of delaying it.
+    public func purchase(_ product: Product, beforeSubmit: (@Sendable () async -> Void)? = nil) async throws -> AplynaCustomerInfo {
         guard !purchasing else { throw AplynaBillingError.busy }
         purchasing = true
         defer { purchasing = false }
         try await requireStoreEnvironment()
         let customer = try await customerIdentity()
-        let catalog: BillingProducts = try await request(path: "v1/customers/\(customer.id.uuidString.lowercased())/products", customer: customer)
-        guard catalog.products.contains(where: { $0.provider == "apple" && $0.identifier == product.id && $0.type != "consumable" && !$0.entitlements.isEmpty }) else { throw AplynaBillingError.unmappedProduct }
+        let mapped: ([BillingProducts.Entry]) -> Bool = { $0.contains { Self.purchasable($0) && $0.identifier == product.id } }
+        let reused = mapping.entries() != nil
+        var entries = try await productMapping(customer: customer)
+        // A product mapped since the reused read is found by reading once more before refusing.
+        if reused, !mapped(entries) { entries = try await productMapping(customer: customer, fresh: true) }
+        guard mapped(entries) else { throw AplynaBillingError.unmappedProduct }
         switch try await product.purchase(options: [.appAccountToken(customer.appAccountToken)]) {
-        case .success(let result): return try await submit(result, customer: customer)
+        case .success(let result):
+            await beforeSubmit?()
+            return try await submit(result, customer: customer)
         case .pending: throw AplynaBillingError.pending
         case .userCancelled: throw AplynaBillingError.cancelled
         @unknown default: throw AplynaBillingError.invalidResponse
@@ -199,11 +268,23 @@ public actor AplynaBillingClient {
     }
     /// Call on launch and when Transaction.updates produces a result.
     /// StoreKit keeps unfinished transactions available when the network fails.
-    public func syncPendingPurchases() async throws -> AplynaCustomerInfo {
+    public func syncPendingPurchases() async throws -> AplynaCustomerInfo { try await syncPurchases(claim: false) }
+    /// Purchases made before Aplyna have no account token: they are offered to the
+    /// server, which adopts them while no other customer owns them. A purchase that
+    /// another customer owns moves only on an explicit restore (claim).
+    private func syncable(_ transaction: Transaction, customer: BillingIdentity, claim: Bool) -> Bool {
+        claim || transaction.appAccountToken == nil || transaction.appAccountToken == customer.appAccountToken
+    }
+    private func submitTolerant(_ result: VerificationResult<Transaction>, customer: BillingIdentity, renewal: VerificationResult<Product.SubscriptionInfo.RenewalInfo>? = nil, claim: Bool) async throws {
+        do { _ = try await submit(result, customer: customer, renewal: renewal, claim: claim) }
+        catch AplynaBillingError.server(409, _) where !claim {}
+        catch AplynaBillingError.customerConflict where !claim {}
+    }
+    private func syncPurchases(claim: Bool) async throws -> AplynaCustomerInfo {
         try await requireStoreEnvironment()
         let customer = try await customerIdentity()
         for await result in Transaction.unfinished {
-            if case .verified(let transaction) = result, transaction.appAccountToken == customer.appAccountToken { _ = try await submit(result, customer: customer) }
+            if case .verified(let transaction) = result, syncable(transaction, customer: customer, claim: claim) { try await submitTolerant(result, customer: customer, claim: claim) }
         }
         try await reconcileRevocations(customer: customer)
         // Status includes expired/revoked transactions, so a foreground refresh
@@ -212,8 +293,8 @@ public actor AplynaBillingClient {
         for product in try await mappedProducts() {
             if let subscription = product.subscription, groups.insert(subscription.subscriptionGroupID).inserted {
                 for status in try await subscription.status {
-                    if case .verified(let transaction) = status.transaction, transaction.appAccountToken == customer.appAccountToken {
-                        _ = try await submit(status.transaction, customer: customer, renewal: status.renewalInfo)
+                    if case .verified(let transaction) = status.transaction, syncable(transaction, customer: customer, claim: claim) {
+                        try await submitTolerant(status.transaction, customer: customer, renewal: status.renewalInfo, claim: claim)
                     }
                 }
             }
@@ -267,19 +348,21 @@ public actor AplynaBillingClient {
     public func handleTransactionUpdate(_ result: VerificationResult<Transaction>) async throws -> AplynaCustomerInfo {
         try await submit(result, customer: try await customerIdentity())
     }
-    /// Invoke only from a user-requested Restore purchases action.
+    /// Invoke only from a user-requested Restore purchases action. It moves this
+    /// Apple Account's purchases to this device's customer.
     public func restorePurchases() async throws -> AplynaCustomerInfo {
         try await requireStoreEnvironment()
         try await AppStore.sync()
-        return try await syncPendingPurchases()
+        return try await syncPurchases(claim: true)
     }
-    private func submit(_ result: VerificationResult<Transaction>, customer: BillingIdentity, renewal: VerificationResult<Product.SubscriptionInfo.RenewalInfo>? = nil) async throws -> AplynaCustomerInfo {
+    private func submit(_ result: VerificationResult<Transaction>, customer: BillingIdentity, renewal: VerificationResult<Product.SubscriptionInfo.RenewalInfo>? = nil, claim: Bool = false) async throws -> AplynaCustomerInfo {
         guard case .verified(let transaction) = result else { throw AplynaBillingError.unverifiedPurchase }
         guard transaction.environment.rawValue.lowercased() == environment.rawValue else { throw AplynaBillingError.environmentMismatch }
-        guard transaction.appAccountToken == customer.appAccountToken else { throw AplynaBillingError.customerConflict }
+        guard syncable(transaction, customer: customer, claim: claim) else { throw AplynaBillingError.customerConflict }
         // Signature and environment are verified again by the server. Xcode
         // local StoreKit signatures are intentionally not accepted in cloud.
         var body: [String: Any] = ["environment": environment.rawValue, "signedTransaction": result.jwsRepresentation]
+        if claim { body["claim"] = true }
         if let renewal {
             guard case .verified(let value) = renewal, value.originalTransactionID == transaction.originalID else { throw AplynaBillingError.unverifiedPurchase }
             body["signedRenewalInfo"] = renewal.jwsRepresentation

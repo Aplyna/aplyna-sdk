@@ -18,12 +18,16 @@ public actor AplynaBillingBridge {
             throw AplynaBridgeError.invalidArguments("Billing arguments must be a JSON object within 256 KB.")
         }
         if method == "billing.configure" {
-            guard let raw = args["environment"] as? String, let environment = AplynaBillingEnvironment(rawValue: raw),
+            guard let raw = args["environment"] as? String,
                   let key = args["apiKey"] as? String, key.hasPrefix("aplyna_ios_"),
                   let base = args["gatewayUrl"] as? String, let url = URL(string: base),
                   let sandboxOnly = args["sandboxOnly"] as? Bool else {
                 throw AplynaBridgeError.invalidArguments("Configure billing with an iOS app SDK key, gateway URL, environment and sandboxOnly boolean.")
             }
+            // "automatic" follows the install: production from the App Store,
+            // sandbox for TestFlight, development builds and App Review.
+            let resolved = raw == "automatic" ? try await AplynaBillingClient.detectStoreEnvironment() : raw
+            guard let environment = AplynaBillingEnvironment(rawValue: resolved) else { throw AplynaBillingError.environmentMismatch }
             updates?.cancel()
             client = nil
             let configured = try AplynaBillingClient(gatewayURL: url, sdkKey: key, environment: environment, sandboxOnly: sandboxOnly)
@@ -49,15 +53,30 @@ public actor AplynaBillingBridge {
         guard let client else { throw AplynaBridgeError.notConfigured }
         switch method {
         case "billing.customerInfo": return try encodeValue(await client.customerInfo())
+        case "billing.serverCredential":
+            let credential = try await client.serverCredential()
+            return try encode(["customerId": credential.customerId, "customerToken": credential.customerToken, "environment": credential.environment])
         case "billing.sync": return try encodeValue(await client.syncPendingPurchases())
         case "billing.restore": return try encodeValue(await client.restorePurchases())
         case "billing.diagnostics": return try encode(["updateError": updateError as Any? ?? NSNull()])
         case "billing.products":
-            let products = try await client.mappedProducts()
-            return try encode(products.map { product in
-                ["id": product.id, "name": product.displayName, "price": product.displayPrice,
-                 "subscriptionGroupId": product.subscription?.subscriptionGroupID as Any? ?? NSNull()] as [String: Any]
-            })
+            var rows: [[String: Any]] = []
+            for product in try await client.mappedProducts() {
+                // Apple decides introductory-offer eligibility per Apple ID; unknown stays null.
+                var eligible: Any = NSNull()
+                if let subscription = product.subscription, subscription.introductoryOffer != nil {
+                    eligible = await subscription.isEligibleForIntroOffer
+                }
+                rows.append(["id": product.id, "name": product.displayName, "price": product.displayPrice,
+                 "amountMicros": NSDecimalNumber(decimal: product.price * 1_000_000).rounding(accordingToBehavior: NSDecimalNumberHandler(roundingMode: .plain, scale: 0, raiseOnExactness: false, raiseOnOverflow: false, raiseOnUnderflow: false, raiseOnDivideByZero: false)).stringValue,
+                 "currency": product.priceFormatStyle.currencyCode,
+                 "subscriptionGroupId": product.subscription?.subscriptionGroupID as Any? ?? NSNull(),
+                 "type": product.type == .consumable ? "consumable" : product.type == .nonConsumable ? "non_consumable" : "subscription",
+                 "subscriptionPeriod": product.subscription.map { Self.period($0.subscriptionPeriod) } as Any? ?? NSNull(),
+                 "introductoryOffer": product.subscription?.introductoryOffer.map { Self.offer($0) } as Any? ?? NSNull(),
+                 "introductoryOfferEligible": eligible])
+            }
+            return try encode(rows)
         case "billing.purchase":
             guard ["basePlanId", "offerToken", "replacedProductId", "replacementMode"].allSatisfy({ args[$0] == nil }) else {
                 throw AplynaBridgeError.invalidArguments("Google Play offer and replacement options are Android-only.")
@@ -109,6 +128,16 @@ public actor AplynaBillingBridge {
         }
     }
     private func recordUpdateError(_ message: String?) { updateError = message }
+    private static func period(_ value: Product.SubscriptionPeriod) -> String {
+        let unit: String
+        switch value.unit { case .day: unit = "D"; case .week: unit = "W"; case .month: unit = "M"; case .year: unit = "Y"; @unknown default: unit = "D" }
+        return "P\(value.value)\(unit)"
+    }
+    private static func offer(_ value: Product.SubscriptionOffer) -> [String: Any] {
+        let mode: String
+        switch value.paymentMode { case .freeTrial: mode = "free_trial"; case .payAsYouGo: mode = "pay_as_you_go"; case .payUpFront: mode = "pay_up_front"; default: mode = "unknown" }
+        return ["paymentMode": mode, "price": value.displayPrice, "period": period(value.period), "periodCount": value.periodCount]
+    }
     private func productIdentifier(_ args: [String: Any]) throws -> String {
         guard let id = args["productId"] as? String, !id.isEmpty, id.count <= 200 else { throw AplynaBillingError.unmappedProduct }
         return id

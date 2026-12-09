@@ -72,6 +72,7 @@ public actor AplynaBridge {
         case "collectAppleAdsAttribution": try await client.collectAppleAdsAttribution()
         case "refreshTrackingAuthorizationStatus": try await client.refreshTrackingAuthorizationStatus()
         case "setAppLanguage": try await client.setAppLanguage(optionalText(arguments, "language"))
+        case "setMetaAttribution": try await client.setMetaAttribution(appUserID: text(arguments, "appUserId"), anonymousID: optionalText(arguments, "anonymousId"), advertisingID: optionalText(arguments, "advertisingId"))
         case "pendingEventCount": return String(await client.pendingEventCount)
         case "assignment":
             let value = try await client.assignment(flowID: identifier(text(arguments, "flowId")))

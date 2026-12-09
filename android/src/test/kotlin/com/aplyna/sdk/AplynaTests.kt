@@ -81,6 +81,41 @@ class AplynaTests {
             assertEquals("0", bridge.invoke("pendingEventCount", "{}"))
         } finally { server.shutdown(); directory.deleteRecursively() }
     }
+    @Test fun metaAttributionQueuesOneReservedEventAndNeverReportsALimitedAdvertisingId() {
+        val directory = Files.createTempDirectory("aplyna-kotlin-meta-").toFile()
+        val server = MockWebServer()
+        server.enqueue(MockResponse().setResponseCode(202).setBody("{}")); server.start()
+        try {
+            val device = { mapOf("os_version" to "15", "device_model" to "Pixel 9", "locale" to "fr-FR", "timezone" to "Europe/Paris", "app_version" to "2.4.0", "app_build" to "512") }
+            val client = AplynaClient(server.url("/").toString(), "test", "meta_customer", directory, deviceMetadataProvider = { null }, metaDeviceProvider = device)
+            assertThrows(IllegalStateException::class.java) { client.setMetaAttribution("customer_two", "XZ1A2B3C4D-5E6F") }
+            client.setConsent(true)
+            client.setMetaAttribution("customer_two", advertisingId = "00000000-0000-0000-0000-000000000000")
+            client.setMetaAttribution("customer_two")
+            assertEquals(0, client.pendingEventCount())
+            assertThrows(IllegalArgumentException::class.java) { client.setMetaAttribution("", "XZ1A2B3C4D-5E6F") }
+            assertThrows(IllegalArgumentException::class.java) { client.setMetaAttribution("customer_two", "bad id") }
+            assertThrows(IllegalArgumentException::class.java) { client.setMetaAttribution("customer_two", advertisingId = "not-an-id") }
+            client.setMetaAttribution("customer_two", "XZ1A2B3C4D-5E6F", "38400000-8cf0-11bd-b23e-10b96e40000d")
+            assertEquals(1, client.pendingEventCount())
+            client.flush()
+            val event = JSONObject(server.takeRequest().body.readUtf8()).getJSONArray("events").getJSONObject(0)
+            assertEquals("meta_identity", event.getString("name"))
+            assertFalse(event.has("flow_id"))
+            val properties = event.getJSONObject("properties")
+            assertEquals(setOf("app_user_id", "anon_id", "advertising_id", "os_version", "device_model", "locale", "timezone", "app_version", "app_build"), properties.keys().asSequence().toSet())
+            assertEquals("customer_two", properties.getString("app_user_id"))
+            assertEquals("XZ1A2B3C4D-5E6F", properties.getString("anon_id"))
+            assertEquals("38400000-8cf0-11bd-b23e-10b96e40000d", properties.getString("advertising_id"))
+            assertEquals("15", properties.getString("os_version"))
+            val bridge = AplynaBridge(directory)
+            bridge.invoke("configure", """{"baseUrl":"https://example.test","apiKey":"test","installationId":"meta_bridge"}""")
+            bridge.invoke("setConsent", """{"granted":true}""")
+            bridge.invoke("setMetaAttribution", """{"appUserId":"customer_two","anonymousId":"XZ1A2B3C4D-5E6F","advertisingId":null}""")
+            assertEquals("1", bridge.invoke("pendingEventCount", "{}"))
+            assertThrows(IllegalArgumentException::class.java) { bridge.invoke("setMetaAttribution", """{"anonymousId":"XZ1A2B3C4D-5E6F"}""") }
+        } finally { server.shutdown(); directory.deleteRecursively() }
+    }
     @Test fun rejectedDeliveryRetainsQueue() {
         val directory = Files.createTempDirectory("aplyna-kotlin-rejected-").toFile()
         val server = MockWebServer()

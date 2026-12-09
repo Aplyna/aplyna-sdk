@@ -1,3 +1,11 @@
+## 1.0.2
+
+- iOS purchases open the App Store sheet sooner: loading offerings also reads what checkout needs (billing customer, store environment, product mapping), so `purchasePackage` no longer waits on the network at the tap.
+- iOS: a purchase is no longer stopped before the App Store sheet when Apple returns no app transaction (development builds without a sandbox account, App Store outages). The purchased transaction's signed environment is still verified on the device and on the server.
+- `Aplyna.setMetaAttribution` reports the identifiers the Meta Conversions API integration needs (billing App User ID, Meta anonymous ID, optional advertising ID supplied by the app). The SDK never reads an advertising ID and never shows the tracking prompt.
+- `Aplyna.billing` on iOS: `automatic` environment, `serverCredential()` for the app's own backend, introductory offers with eligibility, regular price and period on products, consumables and non-consumables.
+- Android billing (not released; under device validation): base plans and offers as `subscriptionOptions` with a `defaultOption`, `purchaseSubscriptionOption`, one-time products and an explicit restore.
+
 ## 1.0.1
 
 - First pub.dev release. Package metadata, MIT licence and documentation links.

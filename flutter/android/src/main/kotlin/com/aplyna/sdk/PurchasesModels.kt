@@ -213,26 +213,75 @@ data class Period(val value: Int, val unit: Unit, val iso8601: String) {
 
 enum class ProductType { SUBS, INAPP, UNKNOWN }
 
+enum class RecurrenceMode { INFINITE_RECURRING, FINITE_RECURRING, NON_RECURRING, UNKNOWN }
+
+/** One step of a Google Play offer: a free trial, an introductory price or the regular price. */
+data class PricingPhase(val billingPeriod: Period, val recurrenceMode: RecurrenceMode, val billingCycleCount: Int?, val price: Price)
+
+/**
+ * A base plan, or one of its offers, as Google Play returned it for this customer.
+ * Same names as RevenueCat's SubscriptionOption; `id` is `basePlanId` or `basePlanId:offerId`.
+ */
+data class SubscriptionOption(val id: String, val basePlanId: String, val offerId: String?, val pricingPhases: List<PricingPhase>, val tags: List<String>) {
+    val isBasePlan: Boolean get() = offerId == null
+    val fullPricePhase: PricingPhase? get() = pricingPhases.lastOrNull()
+    val freePhase: PricingPhase? get() = pricingPhases.dropLast(1).firstOrNull { it.price.amountMicros == 0L }
+    val introPhase: PricingPhase? get() = pricingPhases.dropLast(1).firstOrNull { it.price.amountMicros > 0L }
+    val billingPeriod: Period? get() = fullPricePhase?.billingPeriod
+    val isPrepaid: Boolean get() = fullPricePhase?.recurrenceMode == RecurrenceMode.NON_RECURRING
+
+    companion object {
+        /** Offers carrying one of these tags are never chosen automatically. */
+        val ignoredTags = setOf("aplyna-ignore-offer", "rc-ignore-offer", "rc-customer-center")
+
+        fun from(offer: AplynaBillingOffer): SubscriptionOption = SubscriptionOption(
+            id = if (offer.offerId == null) offer.basePlanId else "${offer.basePlanId}:${offer.offerId}", basePlanId = offer.basePlanId, offerId = offer.offerId,
+            pricingPhases = offer.pricingPhases.map { phase ->
+                PricingPhase(Period.create(phase.billingPeriod), when (phase.recurrenceMode) { 1 -> RecurrenceMode.INFINITE_RECURRING; 2 -> RecurrenceMode.FINITE_RECURRING; 3 -> RecurrenceMode.NON_RECURRING; else -> RecurrenceMode.UNKNOWN },
+                    phase.billingCycleCount.takeIf { it > 0 }, Price(phase.price, phase.amountMicros.toLongOrNull() ?: 0, phase.currency))
+            }, tags = offer.tags)
+
+        private fun days(phase: PricingPhase): Long = (phase.billingCycleCount ?: 1).toLong() * phase.billingPeriod.value * when (phase.billingPeriod.unit) {
+            Period.Unit.DAY -> 1; Period.Unit.WEEK -> 7; Period.Unit.MONTH -> 30; Period.Unit.YEAR -> 365; Period.Unit.UNKNOWN -> 0
+        }
+
+        /**
+         * The option a plain purchase buys, chosen like RevenueCat's default option: the longest
+         * free trial, otherwise the cheapest introductory price, otherwise the base plan.
+         */
+        fun default(options: List<SubscriptionOption>): SubscriptionOption? {
+            val offers = options.filter { !it.isBasePlan && it.tags.none(ignoredTags::contains) }
+            return offers.filter { it.freePhase != null }.maxByOrNull { days(it.freePhase!!) }
+                ?: offers.filter { it.introPhase != null }.minByOrNull { it.introPhase!!.price.amountMicros }
+                ?: options.firstOrNull { it.isBasePlan }
+        }
+    }
+}
+
 data class StoreProduct(
     /** `productId:basePlanId` for Google Play subscriptions, as in RevenueCat. */
     val id: String, val type: ProductType, val price: Price, val title: String, val description: String, val period: Period?,
-    val productId: String, val basePlanId: String?, val freeTrialPeriod: Period?, val introductoryPrice: Price?
+    val productId: String, val basePlanId: String?, val freeTrialPeriod: Period?, val introductoryPrice: Price?,
+    /** Every base plan and offer Google Play returned for this customer. */
+    val subscriptionOptions: List<SubscriptionOption> = emptyList(),
+    /** What `purchase(package)` buys: the free trial or introductory offer when the customer is eligible. */
+    val defaultOption: SubscriptionOption? = null
 ) {
     companion object {
-        /** Uses the regular base-plan price; a free first phase is reported as the free trial. */
+        /** Uses the regular base-plan price; the trial and introductory price are those of the default option. */
         fun from(product: AplynaBillingProduct): StoreProduct {
             val regular = product.offers.firstOrNull { it.offerId == null } ?: product.offers.firstOrNull()
             val recurring = regular?.pricingPhases?.lastOrNull()
-            val phases = product.offers.flatMap { it.pricingPhases.dropLast(1) }
-            val free = phases.firstOrNull { it.amountMicros == "0" }
-            val intro = phases.firstOrNull { it.amountMicros != "0" }
+            val options = product.offers.map(SubscriptionOption::from)
+            val chosen = SubscriptionOption.default(options)
             return StoreProduct(
                 id = product.id, type = ProductType.SUBS,
                 price = Price(recurring?.price ?: product.price, recurring?.amountMicros?.toLongOrNull() ?: 0, recurring?.currency.orEmpty()),
                 title = product.name, description = "", period = recurring?.billingPeriod?.let(Period::create),
                 productId = product.storeProductId, basePlanId = product.basePlanId,
-                freeTrialPeriod = free?.billingPeriod?.let(Period::create),
-                introductoryPrice = intro?.let { Price(it.price, it.amountMicros.toLongOrNull() ?: 0, it.currency) })
+                freeTrialPeriod = chosen?.freePhase?.billingPeriod,
+                introductoryPrice = chosen?.introPhase?.price,
+                subscriptionOptions = options, defaultOption = chosen)
         }
     }
 }

@@ -52,6 +52,21 @@ final class AplynaTests: XCTestCase, @unchecked Sendable {
         do { try await client.flush(); XCTFail("Must fail on revoked key") } catch AplynaError.server(401, _) {}
         let count = await client.pendingEventCount; XCTAssertEqual(count, 1)
     }
+    func testBillingPauseKeepsDurableEventsAndRecoversAfterCardSetup() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        StubProtocol.respond = { _ in (402, Data("{\"error\":\"SDK delivery is paused\"}".utf8)) }
+        let client = AplynaClient(baseURL: URL(string: "https://example.test")!, apiKey: "test", installationID: "billing-pause", cacheDirectory: dir, session: session())
+        try await client.setConsent(true); try await client.track(name: "app_opened")
+        do { try await client.flush(); XCTFail("Billing pause must reject delivery") } catch AplynaError.server(402, _) {}
+        let queued = await client.pendingEventCount; XCTAssertEqual(queued, 1)
+        let restored = AplynaClient(baseURL: URL(string: "https://example.test")!, apiKey: "test", installationID: "billing-pause", cacheDirectory: dir, session: session())
+        let durable = await restored.pendingEventCount; XCTAssertEqual(durable, 1)
+        try await restored.setConsent(true)
+        StubProtocol.respond = { _ in (202, Data("{\"accepted\":1}".utf8)) }
+        try await restored.flush()
+        let delivered = await restored.pendingEventCount; XCTAssertEqual(delivered, 0)
+    }
     func testDesignConfigurationDecodesAndRoundTripsAlongsideLegacyContent() throws {
         let legacy = ##"{"schema_version":1,"flow_id":"flow_1","version":1,"mode":"visual","steps":[{"id":"welcome","title":"Hello","body":"Welcome","button":"Continue","accent":"#DCE8DD","symbol":"leaf"}]}"##
         let decoder = JSONDecoder()

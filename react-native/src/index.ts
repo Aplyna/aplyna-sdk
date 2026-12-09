@@ -29,6 +29,8 @@ export type {
   PurchasesPackage,
   PurchasesStoreProduct,
   PurchasesIntroPrice,
+  PricingPhase,
+  SubscriptionOption,
   PurchasesStoreTransaction,
   PurchasesConfiguration,
   PurchasesError,

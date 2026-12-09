@@ -126,3 +126,32 @@ test('Android billing forwards explicit offers and replacements without granting
   assert.deepEqual(calls.at(-1), { method: 'billing.manageSubscriptions', args: { productId: 'subscription:monthly' } });
   assert.equal(calls.some(c => c.method === 'configure' || c.method === 'setConsent'), false);
 });
+
+test("Meta attribution forwards the host app's identifiers and never invents one", async () => {
+  const calls: { method: string; args: unknown }[] = [];
+  const client = createAplyna({
+    async invoke(method, json) {
+      calls.push({ method, args: JSON.parse(json) });
+      return "null";
+    },
+  });
+  await client.setMetaAttribution({
+    appUserId: "customer_one",
+    anonymousId: "XZ1A2B3C4D-5E6F",
+    advertisingId: "6D92078A-8246-4BA4-AE5B-76104861E7DC",
+  });
+  assert.deepEqual(calls.at(-1), {
+    method: "setMetaAttribution",
+    args: {
+      appUserId: "customer_one",
+      anonymousId: "XZ1A2B3C4D-5E6F",
+      advertisingId: "6D92078A-8246-4BA4-AE5B-76104861E7DC",
+    },
+  });
+  await client.setMetaAttribution({ appUserId: "customer_one", anonymousId: "" });
+  assert.deepEqual(calls.at(-1)?.args, {
+    appUserId: "customer_one",
+    anonymousId: null,
+    advertisingId: null,
+  });
+});

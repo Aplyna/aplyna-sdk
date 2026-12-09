@@ -41,7 +41,7 @@ public actor PurchasesBridge {
             await purchases.core.setAttributes(raw.mapValues { $0 as? String })
             return "null"
         case "purchases.purchaseProduct":
-            guard let identifier = args["productIdentifier"] as? String, let product = await purchases.products([identifier]).first else {
+            guard let identifier = args["productIdentifier"] as? String, let product = await purchases.core.product(identifier) else {
                 throw PurchasesErrors.make(.productNotAvailableForPurchaseError)
             }
             let result = try await purchases.purchase(product: product)

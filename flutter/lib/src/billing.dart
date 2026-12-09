@@ -1,6 +1,9 @@
 part of '../aplyna.dart';
 
-enum AplynaBillingEnvironment { sandbox, production }
+/// `automatic` follows the install on iOS: production from the App Store,
+/// sandbox for TestFlight, development builds and App Review. On Android it is
+/// production unless `googlePlayLicenseTester` is set.
+enum AplynaBillingEnvironment { sandbox, production, automatic }
 
 enum AplynaBillingReplacementMode {
   withTimeProration,
@@ -18,12 +21,51 @@ class AplynaBillingProduct {
         subscriptionGroupId = json['subscriptionGroupId'] as String?,
         storeProductId = json['storeProductId'] as String?,
         basePlanId = json['basePlanId'] as String?,
+        type = json['type'] as String? ?? 'subscription',
+        amountMicros = int.tryParse(json['amountMicros'] as String? ?? ''),
+        currency = json['currency'] as String?,
+        subscriptionPeriod = json['subscriptionPeriod'] as String?,
+        introductoryOffer = json['introductoryOffer'] == null
+            ? null
+            : AplynaIntroductoryOffer.fromJson(
+                Map<String, dynamic>.from(json['introductoryOffer'] as Map)),
+        introductoryOfferEligible = json['introductoryOfferEligible'] as bool?,
         offers = List.unmodifiable((json['offers'] as List? ?? []).map((e) =>
             AplynaBillingOffer.fromJson(Map<String, dynamic>.from(e as Map))));
   final String id, name, price;
   final String? subscriptionGroupId;
   final String? storeProductId, basePlanId;
+
+  /// `subscription`, `consumable` or `non_consumable`.
+  final String type;
+
+  /// Regular price in millionths of [currency]; null when the store gave none.
+  final int? amountMicros;
+  final String? currency;
+
+  /// Subscription period as ISO 8601 (P1W, P1M, P1Y); on Android, the base plan's.
+  final String? subscriptionPeriod;
+
+  /// iOS introductory offer. Eligibility is decided by the App Store at checkout.
+  final AplynaIntroductoryOffer? introductoryOffer;
+
+  /// iOS: whether this Apple ID can still use [introductoryOffer]; null when unknown.
+  final bool? introductoryOfferEligible;
   final List<AplynaBillingOffer> offers;
+  bool get consumable => type == 'consumable';
+}
+
+class AplynaIntroductoryOffer {
+  AplynaIntroductoryOffer.fromJson(Map<String, dynamic> json)
+      : paymentMode = json['paymentMode'] as String,
+        price = json['price'] as String,
+        period = json['period'] as String,
+        periodCount = json['periodCount'] as int;
+
+  /// `free_trial`, `pay_as_you_go` or `pay_up_front`.
+  final String paymentMode;
+  final String price, period;
+  final int periodCount;
 }
 
 class AplynaBillingOffer {
@@ -132,6 +174,16 @@ class AplynaBillingStoreStatus {
   final DateTime? expiresAt, gracePeriodExpiresAt;
 }
 
+class AplynaBillingServerCredential {
+  AplynaBillingServerCredential._(Map<String, dynamic> json)
+      : customerId = json['customerId'] as String,
+        customerToken = json['customerToken'] as String,
+        environment = AplynaBillingEnvironment.values
+            .byName(json['environment'] as String);
+  final String customerId, customerToken;
+  final AplynaBillingEnvironment environment;
+}
+
 /// Native store billing, independent of telemetry consent/configuration.
 class AplynaBilling {
   const AplynaBilling._();
@@ -147,20 +199,23 @@ class AplynaBilling {
     return Aplyna._invoke('billing.$method', args);
   }
 
-  Future<void> configure({
+  /// Returns the environment billing runs in (resolved when `automatic`).
+  Future<AplynaBillingEnvironment> configure({
     required String apiKey,
     required AplynaBillingEnvironment environment,
     bool sandboxOnly = true,
     bool googlePlayLicenseTester = false,
     String gatewayUrl = 'https://aplyna.com/api/billing',
   }) async {
-    await _call('configure', {
+    final result = await _call('configure', {
       'apiKey': apiKey,
       'environment': environment.name,
       'sandboxOnly': sandboxOnly,
       'googlePlayLicenseTester': googlePlayLicenseTester,
       'gatewayUrl': gatewayUrl,
     });
+    return AplynaBillingEnvironment.values
+        .byName((result as Map)['environment'] as String);
   }
 
   Future<List<AplynaBillingProduct>> products() async =>
@@ -173,6 +228,13 @@ class AplynaBilling {
           Map<String, dynamic>.from(await _call(method, args) as Map));
 
   Future<AplynaCustomerInfo> customerInfo() => _info('customerInfo');
+
+  /// Lets the app's own backend read this customer's verified info from the
+  /// Aplyna gateway (`GET /v1/customers/{customerId}` with the SDK key and the
+  /// `X-Aplyna-Customer-Token` header). Send it only over HTTPS to your server.
+  Future<AplynaBillingServerCredential> serverCredential() async =>
+      AplynaBillingServerCredential._(Map<String, dynamic>.from(
+          await _call('serverCredential') as Map));
   Future<AplynaCustomerInfo> sync() => _info('sync');
   Future<AplynaCustomerInfo> restore() => _info('restore');
   Future<AplynaCustomerInfo> purchase(String productId,

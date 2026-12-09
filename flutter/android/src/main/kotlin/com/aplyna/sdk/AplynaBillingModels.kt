@@ -43,21 +43,25 @@ data class AplynaBillingPricingPhase(val price: String, val amountMicros: String
 data class AplynaBillingOffer(val basePlanId: String, val offerId: String?, val offerToken: String, val pricingPhases: List<AplynaBillingPricingPhase>, val tags: List<String>) {
     internal fun json() = JSONObject().put("basePlanId", basePlanId).put("offerId", offerId ?: JSONObject.NULL).put("offerToken", offerToken).put("pricingPhases", JSONArray(pricingPhases.map { it.json() })).put("tags", JSONArray(tags))
 }
-data class AplynaBillingProduct(val id: String, val name: String, val price: String, val storeProductId: String, val basePlanId: String, val offers: List<AplynaBillingOffer>) {
-    internal fun json() = JSONObject().put("id", id).put("name", name).put("price", price).put("subscriptionGroupId", JSONObject.NULL).put("storeProductId", storeProductId).put("basePlanId", basePlanId).put("offers", JSONArray(offers.map { it.json() }))
+data class AplynaBillingProduct(val id: String, val name: String, val price: String, val storeProductId: String, val basePlanId: String, val offers: List<AplynaBillingOffer>, val type: String = "subscription", val amountMicros: String = "", val currency: String = "", val subscriptionPeriod: String? = null) {
+    internal fun json() = JSONObject().put("id", id).put("name", name).put("price", price).put("subscriptionGroupId", JSONObject.NULL).put("storeProductId", storeProductId).put("basePlanId", basePlanId).put("offers", JSONArray(offers.map { it.json() })).put("type", type)
+        .put("amountMicros", amountMicros.ifEmpty { JSONObject.NULL }).put("currency", currency.ifEmpty { JSONObject.NULL }).put("subscriptionPeriod", subscriptionPeriod ?: JSONObject.NULL)
 }
 
 enum class AplynaBillingReplacementMode(val playValue: Int) {
     WITH_TIME_PRORATION(1), CHARGE_PRORATED_PRICE(2), WITHOUT_PRORATION(3), CHARGE_FULL_PRICE(5), DEFERRED(6)
 }
-data class AplynaBillingPurchaseOptions(val basePlanId: String? = null, val offerToken: String? = null, val replacedProductId: String? = null, val replacementMode: AplynaBillingReplacementMode? = null)
+/** `offerId` names one of the offers returned by products(); offer tokens change between store queries, the ID does not. */
+data class AplynaBillingPurchaseOptions(val basePlanId: String? = null, val offerToken: String? = null, val replacedProductId: String? = null, val replacementMode: AplynaBillingReplacementMode? = null, val offerId: String? = null)
 
-internal data class BillingCatalogProduct(val id: String, val productId: String, val basePlanId: String?) {
+internal data class BillingCatalogProduct(val id: String, val productId: String, val basePlanId: String?, val type: String = "subscription") {
+    val oneTime: Boolean get() = type != "subscription"
     companion object {
-        fun parse(id: String): BillingCatalogProduct {
+        fun parse(id: String, type: String = "subscription"): BillingCatalogProduct {
             val parts = id.split(':')
             if (parts.size !in 1..2 || parts.any { !it.matches(Regex("[a-zA-Z0-9_.-]{1,200}")) }) throw AplynaBillingException("APLYNA_BILLING_PRODUCT", "Invalid Google catalog product identifier.")
-            return BillingCatalogProduct(id, parts[0], parts.getOrNull(1))
+            if (type != "subscription" && parts.size != 1) throw AplynaBillingException("APLYNA_BILLING_PRODUCT", "One-time Google products have no base plan.")
+            return BillingCatalogProduct(id, parts[0], parts.getOrNull(1), type)
         }
     }
 }
