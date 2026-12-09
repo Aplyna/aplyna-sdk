@@ -189,7 +189,28 @@ public actor AplynaBillingClient {
     /// installs, sandbox for TestFlight, development and App Review.
     public static func detectStoreEnvironment() async throws -> String {
         guard case .verified(let app) = try await AppTransaction.shared else { throw AplynaBillingError.unverifiedPurchase }
-        return app.environment.rawValue.lowercased()
+        return resolvedStoreEnvironment(reported: app.environment.rawValue.lowercased(), receiptName: Bundle.main.appStoreReceiptURL?.lastPathComponent, simulator: isSimulator)
+    }
+    /// The Simulator only ever reaches the sandbox store, and has no receipt to say so.
+    static var isSimulator: Bool {
+        #if targetEnvironment(simulator)
+        return true
+        #else
+        return false
+        #endif
+    }
+    /// The store environment of this install. `reported` is the environment of Apple's
+    /// verified app transaction, nil when Apple delivered none (no sandbox account signed
+    /// in, an App Store outage). One sandbox sign is enough: the Simulator, a
+    /// `sandboxReceipt` receipt (TestFlight, development and App Review builds) or a
+    /// verified app transaction that is not production. Production is only what is left,
+    /// because assuming it wrongly refuses every test purchase before the store sheet
+    /// opens. The purchased transaction's own signed environment is still checked before
+    /// it is sent, and again by the server.
+    static func resolvedStoreEnvironment(reported: String?, receiptName: String?, simulator: Bool) -> String {
+        // "sandbox", or "xcode" for local StoreKit testing, which the server does not accept.
+        if let reported, reported != "production" { return reported }
+        return simulator || receiptName == "sandboxReceipt" ? "sandbox" : "production"
     }
     public func owns(_ transaction: Transaction) async throws -> Bool {
         let customer = try await customerIdentity()
@@ -204,18 +225,17 @@ public actor AplynaBillingClient {
             catch {
                 // Apple could not deliver the app transaction: a development build with no sandbox
                 // account signed in, or an App Store outage. Checkout stays possible; the next call asks Apple again.
-                guard let assumed = Self.assumedStoreEnvironment(receiptName: Bundle.main.appStoreReceiptURL?.lastPathComponent, sandboxOnly: sandboxOnly) else { throw error }
+                guard let assumed = Self.assumedStoreEnvironment(receiptName: Bundle.main.appStoreReceiptURL?.lastPathComponent, simulator: Self.isSimulator, sandboxOnly: sandboxOnly) else { throw error }
                 actual = assumed
             }
         }
         guard actual == environment.rawValue, !sandboxOnly || actual == "sandbox" else { throw AplynaBillingError.environmentMismatch }
     }
-    /// The environment to assume when Apple returns no app transaction at all. The receipt
-    /// file name decides, as it does when `Purchases` creates this client; the purchased
-    /// transaction's own signed environment is still checked before it is sent, and again by
-    /// the server. A sandbox-only client never assumes: it needs Apple's verified answer.
-    static func assumedStoreEnvironment(receiptName: String?, sandboxOnly: Bool) -> String? {
-        sandboxOnly ? nil : receiptName == "sandboxReceipt" ? "sandbox" : "production"
+    /// The environment to assume when Apple returns no app transaction at all, decided as
+    /// when `Purchases` creates this client. A sandbox-only client never assumes: it needs
+    /// Apple's verified answer.
+    static func assumedStoreEnvironment(receiptName: String?, simulator: Bool, sandboxOnly: Bool) -> String? {
+        sandboxOnly ? nil : resolvedStoreEnvironment(reported: nil, receiptName: receiptName, simulator: simulator)
     }
     /// Which products the server maps to entitlements. `fresh` always reads the server.
     private func productMapping(customer: BillingIdentity, fresh: Bool = false) async throws -> [BillingProducts.Entry] {

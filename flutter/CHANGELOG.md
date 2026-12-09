@@ -1,3 +1,7 @@
+## 1.0.3
+
+- iOS: purchases work in the Simulator and in every sandbox build. The store environment is now sandbox as soon as one sign says so: the Simulator, a `sandboxReceipt` receipt (TestFlight, development and App Review builds) or a verified app transaction that is not production. Before, an install with no readable app transaction and no sandbox receipt was taken for production, so an app with only sandbox enabled was refused before the App Store sheet opened. The purchased transaction's signed environment is still verified on the device and on the server.
+
 ## 1.0.2
 
 - iOS purchases open the App Store sheet sooner: loading offerings also reads what checkout needs (billing customer, store environment, product mapping), so `purchasePackage` no longer waits on the network at the tap.

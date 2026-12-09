@@ -261,9 +261,11 @@ actor PurchasesCore {
         if let connecting { return try await connecting.value }
         let configuration = self.configuration
         let task = Task { () throws -> AplynaBillingClient in
-            var sandbox = Bundle.main.appStoreReceiptURL?.lastPathComponent == "sandboxReceipt"
-            if case .verified(let app)? = try? await AppTransaction.shared { sandbox = app.environment != .production }
-            return try AplynaBillingClient(gatewayURL: configuration.gatewayURL, sdkKey: configuration.apiKey, environment: sandbox ? .sandbox : .production)
+            // Apple's verified app transaction when it can be read; the Simulator and the receipt name decide the rest.
+            var reported: String?
+            if case .verified(let app)? = try? await AppTransaction.shared { reported = app.environment.rawValue.lowercased() }
+            let resolved = AplynaBillingClient.resolvedStoreEnvironment(reported: reported, receiptName: Bundle.main.appStoreReceiptURL?.lastPathComponent, simulator: AplynaBillingClient.isSimulator)
+            return try AplynaBillingClient(gatewayURL: configuration.gatewayURL, sdkKey: configuration.apiKey, environment: resolved == "production" ? .production : .sandbox)
         }
         connecting = task
         defer { connecting = nil }

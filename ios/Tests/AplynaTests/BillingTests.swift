@@ -39,10 +39,25 @@ final class BillingTests: XCTestCase {
         XCTAssertNil(cache.entries(now: read.addingTimeInterval(-60)), "A clock set back never extends the reuse")
     }
     func testMissingAppTransactionFallsBackToTheReceiptNameExceptForSandboxOnlyClients() {
-        XCTAssertEqual(AplynaBillingClient.assumedStoreEnvironment(receiptName: "sandboxReceipt", sandboxOnly: false), "sandbox")
-        XCTAssertEqual(AplynaBillingClient.assumedStoreEnvironment(receiptName: "receipt", sandboxOnly: false), "production")
-        XCTAssertEqual(AplynaBillingClient.assumedStoreEnvironment(receiptName: nil, sandboxOnly: false), "production")
-        XCTAssertNil(AplynaBillingClient.assumedStoreEnvironment(receiptName: "sandboxReceipt", sandboxOnly: true), "A sandbox-only client needs Apple's verified answer")
+        XCTAssertEqual(AplynaBillingClient.assumedStoreEnvironment(receiptName: "sandboxReceipt", simulator: false, sandboxOnly: false), "sandbox")
+        XCTAssertEqual(AplynaBillingClient.assumedStoreEnvironment(receiptName: "receipt", simulator: false, sandboxOnly: false), "production")
+        XCTAssertEqual(AplynaBillingClient.assumedStoreEnvironment(receiptName: nil, simulator: false, sandboxOnly: false), "production")
+        XCTAssertNil(AplynaBillingClient.assumedStoreEnvironment(receiptName: "sandboxReceipt", simulator: false, sandboxOnly: true), "A sandbox-only client needs Apple's verified answer")
+    }
+    func testOneSandboxSignIsEnoughAndProductionIsOnlyWhatIsLeft() {
+        let resolve = AplynaBillingClient.resolvedStoreEnvironment
+        // The Simulator has no sandbox receipt and often no app transaction: it is still the sandbox store.
+        XCTAssertEqual(resolve(nil, "receipt", true), "sandbox")
+        XCTAssertEqual(resolve(nil, nil, true), "sandbox")
+        XCTAssertEqual(AplynaBillingClient.assumedStoreEnvironment(receiptName: nil, simulator: true, sandboxOnly: false), "sandbox")
+        // TestFlight, development and App Review builds carry a sandbox receipt, whatever else is reported.
+        XCTAssertEqual(resolve("production", "sandboxReceipt", false), "sandbox")
+        XCTAssertEqual(resolve("sandbox", "receipt", false), "sandbox")
+        // An App Store install.
+        XCTAssertEqual(resolve("production", "receipt", false), "production")
+        XCTAssertEqual(resolve(nil, "receipt", false), "production")
+        // Local StoreKit testing stays distinct: the server does not accept its signatures.
+        XCTAssertEqual(resolve("xcode", "receipt", true), "xcode")
     }
     func testBillingBridgeDoesNotRequireAnalyticsConsentAndRejectsTestStoreKeys() async throws {
         let bridge = AplynaBillingBridge()

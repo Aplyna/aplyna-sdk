@@ -30,7 +30,7 @@ private fun deviceMetadata(context: Context): Map<String, String> {
         locale(Resources.getSystem())?.let { put("device_locale", it) }
         put("os_version", Build.VERSION.RELEASE)
         runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }.getOrNull()?.let { put("app_version", it) }
-        put("sdk_version", "1.0.2")
+        put("sdk_version", "1.0.3")
     }
 }
 
