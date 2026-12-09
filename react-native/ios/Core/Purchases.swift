@@ -169,9 +169,9 @@ public final class Purchases: @unchecked Sendable {
 
     public func getOfferings(completion: @escaping @Sendable (Offerings?, PublicError?) -> Void) { run(completion) { try await self.getOfferings() } }
     public func getCustomerInfo(completion: @escaping @Sendable (CustomerInfo?, PublicError?) -> Void) { run(completion) { try await self.getCustomerInfo() } }
-    public func restorePurchases(completion: (@Sendable (CustomerInfo?, PublicError?) -> Void)? = nil) { run(completion ?? { _, _ in }) { try await self.restorePurchases() } }
-    public func syncPurchases(completion: (@Sendable (CustomerInfo?, PublicError?) -> Void)? = nil) { run(completion ?? { _, _ in }) { try await self.syncPurchases() } }
-    public func logOut(completion: (@Sendable (CustomerInfo?, PublicError?) -> Void)? = nil) { run(completion ?? { _, _ in }) { try await self.logOut() } }
+    public func restorePurchases(completion: (@Sendable (CustomerInfo?, PublicError?) -> Void)? = nil) { run(completion ?? { @Sendable _, _ in }) { try await self.restorePurchases() } }
+    public func syncPurchases(completion: (@Sendable (CustomerInfo?, PublicError?) -> Void)? = nil) { run(completion ?? { @Sendable _, _ in }) { try await self.syncPurchases() } }
+    public func logOut(completion: (@Sendable (CustomerInfo?, PublicError?) -> Void)? = nil) { run(completion ?? { @Sendable _, _ in }) { try await self.logOut() } }
     public func logIn(_ appUserID: String, completion: @escaping @Sendable (CustomerInfo?, Bool, PublicError?) -> Void) {
         Task { do { let r = try await self.logIn(appUserID); await MainActor.run { completion(r.customerInfo, r.created, nil) } } catch { await MainActor.run { completion(nil, false, error as NSError) } } }
     }
