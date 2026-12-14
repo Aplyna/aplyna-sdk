@@ -14,6 +14,25 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 internal fun billingHash(value: String): String = MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+/** A new customer ID and secret chosen on the device (the token is 32 random bytes, base64url). */
+internal fun newPendingIdentity(): JSONObject {
+    val bytes = ByteArray(32).also { java.security.SecureRandom().nextBytes(it) }
+    // Base64url without padding, by hand: java.util.Base64 needs API 26 and minSdk is 23.
+    val alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    val token = buildString {
+        var i = 0
+        while (i < bytes.size) {
+            val n = (bytes[i].toInt() and 0xff shl 16) or ((bytes.getOrNull(i + 1)?.toInt() ?: 0) and 0xff shl 8) or ((bytes.getOrNull(i + 2)?.toInt() ?: 0) and 0xff)
+            val chars = minOf(4, (bytes.size - i) * 4 / 3 + if ((bytes.size - i) % 3 == 0) 0 else 1)
+            for (k in 0 until chars) append(alphabet[(n shr (18 - 6 * k)) and 63])
+            i += 3
+        }
+    }
+    return JSONObject().put("id", java.util.UUID.randomUUID().toString()).put("customerToken", token)
+}
+internal fun creationBody(chosen: JSONObject, environment: String, installedAt: String?, appUserId: String?): JSONObject =
+    JSONObject().put("environment", environment).put("id", chosen.getString("id")).put("customerToken", chosen.getString("customerToken"))
+        .apply { installedAt?.let { put("installedAt", it) }; appUserId?.let { put("appUserId", it) } }
 internal interface BillingStorage : AutoCloseable { fun read(): JSONObject?; fun write(value: JSONObject); override fun close() {} }
 
 /** Device-bound credentials and purchase tokens are excluded from Android backup. */

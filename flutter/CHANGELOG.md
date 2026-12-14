@@ -1,3 +1,7 @@
+## 1.0.7
+
+- A new billing customer is chosen and saved on the device before it is created on the server, and every retry sends the same one. A lost response, a timeout or a failed save no longer leaves an extra customer on the server, which also counted as a second new customer. A gateway older than 14 December 2026 still works: it then chooses the customer, as before.
+
 ## 1.0.6
 
 - Billing customers report when the app was installed on the device (iOS: the app's Documents folder; Android: Google's first install time). An existing user who updates into an Aplyna billing build is no longer counted as a new customer.

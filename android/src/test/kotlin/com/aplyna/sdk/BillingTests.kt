@@ -99,3 +99,31 @@ class BillingTests {
         assertEquals(20, batch.size)
     }
 }
+
+class BillingIdentityCreationTests {
+    @Test fun deviceChoosesTheCustomerAndSendsItWithItsToken() {
+        val chosen = newPendingIdentity(); val other = newPendingIdentity()
+        assertNotEquals(chosen.getString("id"), other.getString("id"))
+        assertNotEquals(chosen.getString("customerToken"), other.getString("customerToken"))
+        val id = chosen.getString("id")
+        assertEquals(java.util.UUID.fromString(id).toString(), id)
+        // 32 random bytes, base64url without padding: what the worker accepts.
+        assertTrue(Regex("^[A-Za-z0-9_-]{43}$").matches(chosen.getString("customerToken")))
+        val body = creationBody(chosen, "production", "2023-11-14T22:13:20.000Z", "user_1")
+        assertEquals(id, body.getString("id"))
+        assertEquals(chosen.getString("customerToken"), body.getString("customerToken"))
+        assertEquals("production", body.getString("environment"))
+        assertEquals("user_1", body.getString("appUserId"))
+        assertEquals("2023-11-14T22:13:20.000Z", body.getString("installedAt"))
+        assertEquals(setOf("environment", "id", "customerToken"), creationBody(chosen, "sandbox", null, null).keys().asSequence().toSet())
+    }
+    @Test fun tokenEncodingMatchesBase64Url() {
+        // Compare the hand encoder with the JVM's on many random inputs.
+        repeat(200) {
+            val token = newPendingIdentity().getString("customerToken")
+            val decoded = java.util.Base64.getUrlDecoder().decode(token)
+            assertEquals(32, decoded.size)
+            assertEquals(java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(decoded), token)
+        }
+    }
+}

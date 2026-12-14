@@ -69,3 +69,22 @@ final class BillingTests: XCTestCase {
         catch AplynaBridgeError.notConfigured {}
     }
 }
+
+final class BillingIdentityCreationTests: XCTestCase {
+    func testDeviceChoosesTheCustomerAndSendsItWithItsToken() throws {
+        let chosen = try AplynaBillingClient.newIdentity(), other = try AplynaBillingClient.newIdentity()
+        XCTAssertNotEqual(chosen.id, other.id)
+        XCTAssertNotEqual(chosen.customerToken, other.customerToken)
+        XCTAssertEqual(chosen.appAccountToken, chosen.id)
+        // 32 random bytes, base64url without padding: what the worker accepts.
+        XCTAssertNotNil(chosen.customerToken.range(of: "^[A-Za-z0-9_-]{43}$", options: .regularExpression))
+        let body = AplynaBillingClient.creationBody(chosen, environment: .production, installedAt: Date(timeIntervalSince1970: 1_700_000_000), appUserID: "user_1")
+        XCTAssertEqual(body["id"] as? String, chosen.id.uuidString.lowercased())
+        XCTAssertEqual(body["customerToken"] as? String, chosen.customerToken)
+        XCTAssertEqual(body["environment"] as? String, "production")
+        XCTAssertEqual(body["appUserId"] as? String, "user_1")
+        XCTAssertEqual(body["installedAt"] as? String, "2023-11-14T22:13:20.000Z")
+        let bare = AplynaBillingClient.creationBody(chosen, environment: .sandbox, installedAt: nil, appUserID: nil)
+        XCTAssertEqual(Set(bare.keys), ["environment", "id", "customerToken"])
+    }
+}

@@ -76,7 +76,7 @@ public enum AplynaBillingError: Error, LocalizedError, Sendable {
         }
     }
 }
-private struct BillingIdentity: Codable, Sendable {
+struct BillingIdentity: Codable, Sendable {
     let id: UUID
     let customerToken: String
     let appAccountToken: UUID
@@ -436,28 +436,77 @@ public actor AplynaBillingClient {
     private func customerIdentity() async throws -> BillingIdentity {
         if let identity { return identity }
         if let creatingIdentity { return try await creatingIdentity.value }
-        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "com.aplyna.billing", kSecAttrAccount as String: keychainAccount, kSecReturnData as String: true, kSecMatchLimit as String: kSecMatchLimitOne]
-        var item: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &item)
-        if status == errSecSuccess {
-            guard let data = item as? Data, let saved = try? JSONDecoder().decode(BillingIdentity.self, from: data) else { throw AplynaBillingError.invalidIdentity }
-            identity = saved; return saved
-        }
-        guard status == errSecItemNotFound else { throw AplynaBillingError.keychain(status) }
+        if let saved = try keychainRead(keychainAccount) { identity = saved; return saved }
         let task = Task { () throws -> BillingIdentity in
-            var body: [String: Any] = ["environment": environment.rawValue]
-            if let installed = Self.installDate() { body["installedAt"] = Self.timestamp(installed) }
-            if let appUserID { body["appUserId"] = appUserID }
-            let payload = try JSONSerialization.data(withJSONObject: body)
-            let created: BillingIdentity = try await request(path: "v1/customers", method: "POST", body: payload)
-            let values: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "com.aplyna.billing", kSecAttrAccount as String: keychainAccount, kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly, kSecValueData as String: try JSONEncoder().encode(created)]
-            let saved = SecItemAdd(values as CFDictionary, nil)
+            // The customer is chosen and saved on the device before the request, so a
+            // lost response, a failed save or a second instance retries the same one
+            // instead of creating another billing customer.
+            let pendingAccount = keychainAccount + "|pending"
+            var pending = try keychainRead(pendingAccount)
+            if pending == nil {
+                let chosen = try Self.newIdentity()
+                let status = keychainAdd(pendingAccount, chosen)
+                if status == errSecDuplicateItem { pending = try keychainRead(pendingAccount) }
+                else if status == errSecSuccess { pending = chosen }
+                else { throw AplynaBillingError.keychain(status) }
+            }
+            guard let pending else { throw AplynaBillingError.invalidIdentity }
+            let body = Self.creationBody(pending, environment: environment, installedAt: Self.installDate(), appUserID: appUserID)
+            let created: BillingIdentity
+            do { created = try await request(path: "v1/customers", method: "POST", body: try JSONSerialization.data(withJSONObject: body)) }
+            catch AplynaBillingError.server(422, _) {
+                // A gateway older than 14 December 2026 refuses device-chosen customers
+                // (for example after a worker rollback): let it choose, as before.
+                var legacy = body; legacy["id"] = nil; legacy["customerToken"] = nil
+                created = try await request(path: "v1/customers", method: "POST", body: try JSONSerialization.data(withJSONObject: legacy))
+            }
+            catch AplynaBillingError.server(409, let message) {
+                // Unusable ID: forget it so the next attempt chooses a new one.
+                keychainDelete(pendingAccount)
+                throw AplynaBillingError.server(409, message)
+            }
+            let saved = keychainAdd(keychainAccount, created)
+            if saved == errSecDuplicateItem, let existing = try keychainRead(keychainAccount) { keychainDelete(pendingAccount); return existing }
             guard saved == errSecSuccess else { throw AplynaBillingError.keychain(saved) }
+            keychainDelete(pendingAccount)
             return created
         }
         creatingIdentity = task
         defer { creatingIdentity = nil }
         let created = try await task.value; identity = created; return created
+    }
+    /// A new customer ID and secret chosen on the device (the token is 32 random bytes).
+    static func newIdentity() throws -> BillingIdentity {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        guard status == errSecSuccess else { throw AplynaBillingError.keychain(status) }
+        let token = Data(bytes).base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+        let id = UUID()
+        return BillingIdentity(id: id, customerToken: token, appAccountToken: id)
+    }
+    static func creationBody(_ chosen: BillingIdentity, environment: AplynaBillingEnvironment, installedAt: Date?, appUserID: String?) -> [String: Any] {
+        var body: [String: Any] = ["environment": environment.rawValue, "id": chosen.id.uuidString.lowercased(), "customerToken": chosen.customerToken]
+        if let installedAt { body["installedAt"] = timestamp(installedAt) }
+        if let appUserID { body["appUserId"] = appUserID }
+        return body
+    }
+    private func keychainRead(_ account: String) throws -> BillingIdentity? {
+        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "com.aplyna.billing", kSecAttrAccount as String: account, kSecReturnData as String: true, kSecMatchLimit as String: kSecMatchLimitOne]
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess else { throw AplynaBillingError.keychain(status) }
+        guard let data = item as? Data, let saved = try? JSONDecoder().decode(BillingIdentity.self, from: data) else { throw AplynaBillingError.invalidIdentity }
+        return saved
+    }
+    private func keychainAdd(_ account: String, _ value: BillingIdentity) -> OSStatus {
+        guard let data = try? JSONEncoder().encode(value) else { return errSecParam }
+        let values: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "com.aplyna.billing", kSecAttrAccount as String: account, kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly, kSecValueData as String: data]
+        return SecItemAdd(values as CFDictionary, nil)
+    }
+    private func keychainDelete(_ account: String) {
+        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "com.aplyna.billing", kSecAttrAccount as String: account]
+        SecItemDelete(query as CFDictionary)
     }
     /// When this app was installed on the device: its Documents folder is created
     /// with the container, kept across updates and recreated on reinstall. An

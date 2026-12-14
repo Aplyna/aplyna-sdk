@@ -80,16 +80,35 @@ class AplynaBillingClient(
 
     private suspend fun identity(): JSONObject = identities.withLock {
         ensureOpen()
-        if (state == null) state = withContext(Dispatchers.IO) { storage.read() }
+        var pending: JSONObject? = null
+        if (state == null) {
+            val stored = withContext(Dispatchers.IO) { storage.read() }
+            if (stored == null || stored.has("identity")) state = stored else pending = stored.optJSONObject("pending")
+        }
         state?.let { saved ->
             val value = saved.getJSONObject("identity")
             validateIdentity(value)
             return@withLock value
         }
-        val body = JSONObject().put("environment", environment.value)
-        installedAt()?.let { body.put("installedAt", it) }
-        appUserId?.let { body.put("appUserId", it) }
-        val created = withContext(Dispatchers.IO) { gateway.request("v1/customers", body = body) }
+        // The customer is chosen and saved on the device before the request, so a lost
+        // response or a failed save retries the same one instead of creating another.
+        val chosen = pending?.takeIf { validPending(it) } ?: newPendingIdentity().also { fresh ->
+            withContext(Dispatchers.IO) { ensureOpen(); storage.write(JSONObject().put("pending", fresh)) }
+        }
+        val body = creationBody(chosen, environment.value, installedAt(), appUserId)
+        val created = try {
+            withContext(Dispatchers.IO) { gateway.request("v1/customers", body = body) }
+        } catch (error: AplynaBillingException) {
+            // A gateway older than 14 December 2026 refuses device-chosen customers
+            // (for example after a worker rollback): let it choose, as before.
+            if (error.code != "APLYNA_HTTP_422") {
+                // Unusable ID: forget it so the next attempt chooses a new one.
+                if (error.code == "APLYNA_HTTP_409") withContext(Dispatchers.IO) { ensureOpen(); storage.write(JSONObject()) }
+                throw error
+            }
+            body.remove("id"); body.remove("customerToken")
+            withContext(Dispatchers.IO) { gateway.request("v1/customers", body = body) }
+        }
         validateIdentity(created)
         ensureOpen()
         val saved = JSONObject().put("identity", created).put("tokens", JSONObject())
@@ -97,6 +116,10 @@ class AplynaBillingClient(
         state = saved
         created
     }
+    private fun validPending(value: JSONObject) = runCatching {
+        val id = value.getString("id")
+        UUID.fromString(id).toString() == id && Regex("^[A-Za-z0-9_-]{43}$").matches(value.getString("customerToken"))
+    }.getOrDefault(false)
     /** When this app was installed on the device: Google keeps it across updates and resets it on reinstall,
      *  so an existing user updating into an Aplyna build is not a new customer. */
     private fun installedAt(): String? = runCatching {
