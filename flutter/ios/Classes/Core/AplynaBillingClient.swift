@@ -124,12 +124,15 @@ public actor AplynaBillingClient {
     private var verifiedEnvironment: String?
     private var mapping = BillingMappingCache()
     private var revocationAcknowledgementOrder: [String] = []
-    public init(gatewayURL: URL, sdkKey: String, environment: AplynaBillingEnvironment, sandboxOnly: Bool = false, session: URLSession = .shared) throws {
+    /// The app's own user ID a new billing customer starts with; anonymous IDs stay unset.
+    private let appUserID: String?
+    public init(gatewayURL: URL, sdkKey: String, environment: AplynaBillingEnvironment, sandboxOnly: Bool = false, session: URLSession = .shared, appUserID: String? = nil) throws {
         guard gatewayURL.host != nil, gatewayURL.user == nil, gatewayURL.password == nil, gatewayURL.query == nil, gatewayURL.fragment == nil,
               gatewayURL.scheme == "https" || gatewayURL.scheme == "http" && ["localhost", "127.0.0.1", "::1", "[::1]"].contains(gatewayURL.host ?? "") else { throw AplynaBillingError.insecureTransport }
         guard !sandboxOnly || environment == .sandbox else { throw AplynaBillingError.environmentMismatch }
         self.gatewayURL = gatewayURL; self.sdkKey = sdkKey; self.environment = environment; self.session = session
         self.sandboxOnly = sandboxOnly
+        self.appUserID = appUserID
         self.keychainAccount = "\(gatewayURL.absoluteString)|\(Bundle.main.bundleIdentifier ?? "app")|\(environment.rawValue)"
     }
     /// Lets the app's own backend read this customer's verified info from the
@@ -289,11 +292,20 @@ public actor AplynaBillingClient {
     /// Call on launch and when Transaction.updates produces a result.
     /// StoreKit keeps unfinished transactions available when the network fails.
     public func syncPendingPurchases() async throws -> AplynaCustomerInfo { try await syncPurchases(claim: false) }
-    /// Purchases made before Aplyna have no account token: they are offered to the
-    /// server, which adopts them while no other customer owns them. A purchase that
-    /// another customer owns moves only on an explicit restore (claim).
+    /// Purchases made before Aplyna have no account token, or the token the previous
+    /// platform set (RevenueCat uses its App User ID when that is a UUID): they are
+    /// offered to the server, which adopts them while no Aplyna customer owns them. A
+    /// purchase another customer owns moves only on an explicit restore (claim); once
+    /// the server said so, this device stops offering it.
     private func syncable(_ transaction: Transaction, customer: BillingIdentity, claim: Bool) -> Bool {
-        claim || transaction.appAccountToken == nil || transaction.appAccountToken == customer.appAccountToken
+        claim || transaction.appAccountToken == customer.appAccountToken || !conflicts().contains(String(transaction.originalID))
+    }
+    private var conflictsKey: String { "com.aplyna.billing.conflicts|\(keychainAccount)" }
+    private func conflicts() -> [String] { UserDefaults.standard.stringArray(forKey: conflictsKey) ?? [] }
+    private func noteConflict(_ originalID: UInt64, _ conflict: Bool) {
+        var values = conflicts().filter { $0 != String(originalID) }
+        if conflict { values.append(String(originalID)) }
+        UserDefaults.standard.set(Array(values.suffix(64)), forKey: conflictsKey)
     }
     private func submitTolerant(_ result: VerificationResult<Transaction>, customer: BillingIdentity, renewal: VerificationResult<Product.SubscriptionInfo.RenewalInfo>? = nil, claim: Bool) async throws {
         do { _ = try await submit(result, customer: customer, renewal: renewal, claim: claim) }
@@ -318,6 +330,19 @@ public actor AplynaBillingClient {
                     }
                 }
             }
+        }
+        // Lifetime and non-renewing purchases made before Aplyna are finished and have
+        // no subscription status: offer those whose entitlements the server lacks.
+        let entries = try await productMapping(customer: customer, fresh: false)
+        var known: AplynaCustomerInfo?
+        for await result in Transaction.currentEntitlements {
+            guard case .verified(let transaction) = result, transaction.productType == .nonConsumable || transaction.productType == .nonRenewable,
+                  transaction.revocationDate == nil, transaction.environment.rawValue.lowercased() == environment.rawValue,
+                  syncable(transaction, customer: customer, claim: claim),
+                  let entry = entries.first(where: { $0.provider == "apple" && $0.identifier == transaction.productID }) else { continue }
+            if known == nil { known = try await customerInfo() }
+            if !claim, let known, entry.entitlements.allSatisfy(known.hasAccess(to:)) { continue }
+            try await submitTolerant(result, customer: customer, claim: claim)
         }
         return try await customerInfo()
     }
@@ -388,7 +413,13 @@ public actor AplynaBillingClient {
             body["signedRenewalInfo"] = renewal.jwsRepresentation
         }
         let payload = try JSONSerialization.data(withJSONObject: body)
-        let info: AplynaCustomerInfo = try await request(path: "v1/customers/\(customer.id.uuidString.lowercased())/purchases/apple", method: "POST", body: payload, customer: customer)
+        let info: AplynaCustomerInfo
+        do { info = try await request(path: "v1/customers/\(customer.id.uuidString.lowercased())/purchases/apple", method: "POST", body: payload, customer: customer) }
+        catch AplynaBillingError.server(409, let message) where !claim && message.contains("different customer") {
+            noteConflict(transaction.originalID, true)
+            throw AplynaBillingError.server(409, message)
+        }
+        if claim { noteConflict(transaction.originalID, false) }
         remember(info)
         await transaction.finish()
         if transaction.revocationDate != nil {
@@ -414,7 +445,10 @@ public actor AplynaBillingClient {
         }
         guard status == errSecItemNotFound else { throw AplynaBillingError.keychain(status) }
         let task = Task { () throws -> BillingIdentity in
-            let payload = try JSONSerialization.data(withJSONObject: ["environment": environment.rawValue])
+            var body: [String: Any] = ["environment": environment.rawValue]
+            if let installed = Self.installDate() { body["installedAt"] = Self.timestamp(installed) }
+            if let appUserID { body["appUserId"] = appUserID }
+            let payload = try JSONSerialization.data(withJSONObject: body)
             let created: BillingIdentity = try await request(path: "v1/customers", method: "POST", body: payload)
             let values: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "com.aplyna.billing", kSecAttrAccount as String: keychainAccount, kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly, kSecValueData as String: try JSONEncoder().encode(created)]
             let saved = SecItemAdd(values as CFDictionary, nil)
@@ -424,6 +458,22 @@ public actor AplynaBillingClient {
         creatingIdentity = task
         defer { creatingIdentity = nil }
         let created = try await task.value; identity = created; return created
+    }
+    /// When this app was installed on the device: its Documents folder is created
+    /// with the container, kept across updates and recreated on reinstall. An
+    /// existing user updating into an Aplyna build is then not a new customer.
+    static func installDate() -> Date? {
+        #if os(macOS)
+        return nil
+        #else
+        guard let url = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return nil }
+        return (try? url.resourceValues(forKeys: [.creationDateKey]))?.creationDate
+        #endif
+    }
+    static func timestamp(_ date: Date) -> String {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter.string(from: date)
     }
     private func request<T: Decodable>(path: String = "", url: URL? = nil, method: String = "GET", body: Data? = nil, customer: BillingIdentity? = nil) async throws -> T {
         var request = URLRequest(url: url ?? gatewayURL.appendingPathComponent(path))

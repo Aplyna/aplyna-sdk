@@ -98,7 +98,8 @@ class Purchases private constructor(private val configuration: PurchasesConfigur
         if (sandbox) AplynaBillingEnvironment.SANDBOX else AplynaBillingEnvironment.PRODUCTION,
         sandboxOnly = sandbox, googlePlayLicenseTester = sandbox, gatewayUrl = configuration.gatewayUrl)
     private val attributes = Mutex()
-    @Volatile private var user: String = configuration.appUserID?.takeIf(AppUserIDs::isValid) ?: prefs.getString("appUserID", null) ?: AppUserIDs.anonymous()
+    @Volatile private var user: String = configuration.appUserID?.takeIf(AppUserIDs::isValid) ?: prefs.getString("appUserID", null)
+        ?: revenueCatAppUserID(configuration.context) ?: AppUserIDs.anonymous()
     @Volatile private var offerings: Offerings? = null
     @Volatile private var offeringsAt = 0L
     @Volatile private var latest: Pair<AplynaBillingCustomerInfo, Long>? = null
@@ -110,8 +111,20 @@ class Purchases private constructor(private val configuration: PurchasesConfigur
 
     private fun start() {
         prefs.edit().putString("appUserID", user).apply()
+        client.appUserId = user.takeUnless(AppUserIDs::isAnonymous)
         (configuration.context as? Application)?.registerActivityLifecycleCallbacks(this)
-        scope.launch { runCatching { refresh() }; runCatching { flushAttributes() } }
+        scope.launch { runCatching { refresh() }; runCatching { reportAppUserID() }; runCatching { flushAttributes() } }
+    }
+    /** The server learns the configured or logged-in App User ID once per billing customer,
+     *  including one created on a new device or after a reinstall. */
+    private suspend fun reportAppUserID() {
+        if (isAnonymous) return
+        val id = user
+        val marker = "${client.customerId()}|$id"
+        if (prefs.getString("appUserIDReported", null) == marker) return
+        queueAttributes(mapOf("\$appUserId" to id), validate = false)
+        flushAttributes()
+        prefs.edit().putString("appUserIDReported", marker).apply()
     }
     fun close() {
         (configuration.context as? Application)?.unregisterActivityLifecycleCallbacks(this)
@@ -175,7 +188,7 @@ class Purchases private constructor(private val configuration: PurchasesConfigur
     private suspend fun testerFallback(from: AplynaBillingClient): AplynaBillingClient = switching.withLock {
         if (client !== from) return@withLock client
         prefs.edit().putBoolean(LICENSE_TESTER, true).remove("customerInfo").apply()
-        val sandbox = billingClient(true)
+        val sandbox = billingClient(true).also { it.appUserId = user.takeUnless(AppUserIDs::isAnonymous) }
         client = sandbox; offerings = null; latest = null
         from.close()
         // The Sandbox customer is new: give it this install's app user ID too.
@@ -234,8 +247,10 @@ class Purchases private constructor(private val configuration: PurchasesConfigur
         if (appUserID != user) {
             user = appUserID
             prefs.edit().putString("appUserID", appUserID).putStringSet("seenUsers", seen + appUserID).apply()
+            client.appUserId = appUserID
             queueAttributes(mapOf("\$appUserId" to appUserID), validate = false)
         }
+        runCatching { reportAppUserID() }
         runCatching { flushAttributes() }
         LogInResult(awaitCustomerInfo(CacheFetchPolicy.FETCH_CURRENT), created)
     }
@@ -243,6 +258,7 @@ class Purchases private constructor(private val configuration: PurchasesConfigur
         if (isAnonymous) throw PurchasesException(PurchasesError(PurchasesErrorCode.LogOutWithAnonymousUserError))
         runCatching { flushAttributes() }
         user = AppUserIDs.anonymous()
+        client.appUserId = null
         prefs.edit().putString("appUserID", user).apply()
         queueAttributes(mapOf("\$appUserId" to null), validate = false)
         // Tell the server now that this install no longer carries the user ID; a failure is retried later.
@@ -320,4 +336,16 @@ class Purchases private constructor(private val configuration: PurchasesConfigur
     override fun onActivityStopped(activity: Activity) = Unit
     override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
     override fun onActivityDestroyed(activity: Activity) = Unit
+}
+
+/** An app moving from RevenueCat keeps the App User ID RevenueCat saved on this device: in its own
+ *  preferences file, or the app's default preferences for installs that predate it. */
+internal fun revenueCatAppUserID(context: Context): String? {
+    val key = Regex("""com\.revenuecat\.purchases\.[A-Za-z0-9_]+\.new""")
+    for (name in listOf("com_revenuecat_purchases_preferences", "${context.packageName}_preferences")) {
+        val values = runCatching { context.getSharedPreferences(name, Context.MODE_PRIVATE).all }.getOrNull() ?: continue
+        val found = values.filterKeys(key::matches).values.filterIsInstance<String>().filter(AppUserIDs::isValid).distinct()
+        if (found.size == 1) return found.single()
+    }
+    return null
 }

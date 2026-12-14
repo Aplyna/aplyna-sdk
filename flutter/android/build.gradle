@@ -1,5 +1,5 @@
 group = 'com.aplyna.flutter'
-version = '1.0.4'
+version = '1.0.6'
 buildscript {
     repositories { google(); mavenCentral() }
     dependencies { classpath 'com.android.tools.build:gradle:8.9.1'; classpath 'org.jetbrains.kotlin:kotlin-gradle-plugin:2.1.20' }
@@ -15,6 +15,6 @@ android {
 }
 repositories { google(); mavenCentral() }
 dependencies {
-    implementation 'com.android.billingclient:billing:9.1.0'
+    implementation 'com.android.billingclient:billing:8.3.0'
     implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2'
 }

@@ -3,6 +3,21 @@ import StoreKit
 @testable import Aplyna
 
 final class PurchasesTests: XCTestCase {
+    func testRevenueCatAppUserIDCarriesOverFromItsDefaults() {
+        let key = "com.revenuecat.userdefaults.appUserID.new"
+        let suite = UserDefaults(suiteName: "com.revenuecat.user_defaults")!
+        defer { UserDefaults.standard.removeObject(forKey: key); suite.removeObject(forKey: key) }
+        UserDefaults.standard.removeObject(forKey: key); suite.removeObject(forKey: key)
+        XCTAssertNil(PurchasesCore.revenueCatAppUserID())
+        suite.set("$RCAnonymousID:4b0c7a1e2f3d4c5b6a798877665544aa", forKey: key)
+        XCTAssertEqual(PurchasesCore.revenueCatAppUserID(), "$RCAnonymousID:4b0c7a1e2f3d4c5b6a798877665544aa")
+        UserDefaults.standard.set("user_42", forKey: key)
+        XCTAssertEqual(PurchasesCore.revenueCatAppUserID(), "user_42")
+        UserDefaults.standard.set("null", forKey: key)
+        XCTAssertEqual(PurchasesCore.revenueCatAppUserID(), "$RCAnonymousID:4b0c7a1e2f3d4c5b6a798877665544aa")
+        XCTAssertEqual(AplynaBillingClient.timestamp(Date(timeIntervalSince1970: 1_765_000_000.25)), "2025-12-06T05:46:40.250Z")
+    }
+
     private func info(_ json: String) throws -> AplynaCustomerInfo { try JSONDecoder().decode(AplynaCustomerInfo.self, from: Data(json.utf8)) }
     private let now = ISO8601DateFormatter().date(from: "2026-11-12T12:00:00Z")!
 

@@ -35,6 +35,8 @@ class AplynaBillingClient(
     private val identities = Mutex()
     private val purchases = Mutex()
     private var state: JSONObject? = null
+    /** The app's own user ID a new billing customer starts with (Purchases sets it); anonymous IDs stay unset. */
+    @Volatile var appUserId: String? = null
     private class Pending(val product: String, val previousTokens: Set<String>, val result: CompletableDeferred<AplynaBillingCustomerInfo>) {
         @Volatile var transaction: AplynaBillingTransaction? = null
     }
@@ -84,7 +86,10 @@ class AplynaBillingClient(
             validateIdentity(value)
             return@withLock value
         }
-        val created = withContext(Dispatchers.IO) { gateway.request("v1/customers", body = JSONObject().put("environment", environment.value)) }
+        val body = JSONObject().put("environment", environment.value)
+        installedAt()?.let { body.put("installedAt", it) }
+        appUserId?.let { body.put("appUserId", it) }
+        val created = withContext(Dispatchers.IO) { gateway.request("v1/customers", body = body) }
         validateIdentity(created)
         ensureOpen()
         val saved = JSONObject().put("identity", created).put("tokens", JSONObject())
@@ -92,6 +97,13 @@ class AplynaBillingClient(
         state = saved
         created
     }
+    /** When this app was installed on the device: Google keeps it across updates and resets it on reinstall,
+     *  so an existing user updating into an Aplyna build is not a new customer. */
+    private fun installedAt(): String? = runCatching {
+        @Suppress("DEPRECATION") val at = app.packageManager.getPackageInfo(app.packageName, 0).firstInstallTime
+        if (at <= 0) null else java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", java.util.Locale.US)
+            .apply { timeZone = java.util.TimeZone.getTimeZone("UTC") }.format(java.util.Date(at))
+    }.getOrNull()
     private fun validateIdentity(value: JSONObject) {
         val id = value.getString("id")
         if (UUID.fromString(id).toString() != id || value.getString("environment") != environment.value ||
@@ -191,10 +203,12 @@ class AplynaBillingClient(
     }
     private fun tokens(): JSONObject = checkNotNull(state).getJSONObject("tokens")
     private suspend fun save() = withContext(Dispatchers.IO) { ensureOpen(); storage.write(checkNotNull(state)) }
-    /** Purchases made before Aplyna carry no account ID: the server adopts them while no other customer owns them. */
+    /** This customer's purchase: its account ID, none (made before Aplyna), or one the server verified for it
+     *  (a purchase the previous platform tagged with its own account ID, such as RevenueCat's App User ID hash). */
     private fun owns(value: Purchase, customer: JSONObject, claim: Boolean = false): Boolean = value.packageName == app.packageName &&
         (claim || value.accountIdentifiers?.obfuscatedAccountId == customer.getString("googleObfuscatedAccountId") ||
-            value.accountIdentifiers?.obfuscatedAccountId.isNullOrEmpty())
+            value.accountIdentifiers?.obfuscatedAccountId.isNullOrEmpty() ||
+            tokens().optJSONObject(billingHash(value.purchaseToken))?.let { it.optBoolean("verified", false) && !it.optBoolean("conflict", false) } == true)
     private suspend fun remember(value: Purchase, catalog: List<BillingCatalogProduct>, claim: Boolean) {
         val values = tokens(); val key = billingHash(value.purchaseToken)
         if (values.has(key)) {
@@ -264,14 +278,17 @@ class AplynaBillingClient(
         val completed = current.filter { it.purchaseState == Purchase.PurchaseState.PURCHASED && it.products.any(mapped::contains) }
         if (strictProduct != null && completed.any { strictProduct in it.products && !owns(it, customer) })
             throw AplynaBillingException("APLYNA_BILLING_CUSTOMER_CONFLICT", "The Google purchase belongs to a different billing customer.")
-        val owned = completed.filter { owns(it, customer, claim) }
+        // Every purchase of this package is offered: the server adopts one no Aplyna customer owns
+        // (including those another platform tagged) and answers 409 for another customer's, which is
+        // then remembered as a conflict until an explicit restore.
+        val owned = completed.filter { it.packageName == app.packageName }
         owned.forEach { remember(it, catalogProducts, claim) }
         val currentKeys = owned.map { billingHash(it.purchaseToken) }.toSet()
         val now = System.currentTimeMillis()
         val expired = tokens().keys().asSequence().filter { key ->
             val row = tokens().getJSONObject(key)
-            key !in currentKeys && row.optBoolean("verified", false) && !row.optBoolean("recentActive", false) &&
-                row.nullableString("expiresAt")?.let { billingDateMillis(it) < now - 60L * 24 * 60 * 60 * 1000 } == true
+            key !in currentKeys && (row.optBoolean("conflict", false) || row.optBoolean("verified", false) && !row.optBoolean("recentActive", false) &&
+                row.nullableString("expiresAt")?.let { billingDateMillis(it) < now - 60L * 24 * 60 * 60 * 1000 } == true)
         }.toList()
         expired.forEach { tokens().remove(it) }
         if (expired.isNotEmpty()) save()
@@ -321,17 +338,22 @@ class AplynaBillingClient(
                 if (chosen == null) throw AplynaBillingException("APLYNA_BILLING_OFFER", "Choose an eligible offer returned by products(); the requested offer is not available to this customer.")
                 if ((options.replacedProductId == null) != (options.replacementMode == null)) throw AplynaBillingException("APLYNA_ARGUMENTS", "A plan replacement requires both replacedProductId and replacementMode.")
                 val product = BillingFlowParams.ProductDetailsParams.newBuilder().setProductDetails(checkNotNull(details[row.storeProductId])).setOfferToken(chosen.offerToken)
-                val flow = BillingFlowParams.newBuilder().setObfuscatedAccountId(customer.getString("googleObfuscatedAccountId"))
+                val flow = BillingFlowParams.newBuilder()
+                var tagged = true
                 if (options.replacedProductId != null) {
                     val previous = BillingCatalogProduct.parse(options.replacedProductId)
                     val current = queryPurchases().filter { it.purchaseState == Purchase.PurchaseState.PURCHASED && previous.productId in it.products && owns(it, customer) }
                     if (current.size != 1) throw AplynaBillingException("APLYNA_BILLING_CUSTOMER_CONFLICT", "Choose an owned current subscription for replacement.")
+                    // Google rejects a replacement whose account ID differs from the replaced subscription's
+                    // (a purchase made before Aplyna has none, or the previous platform's): leave it unset then.
+                    tagged = current.single().accountIdentifiers?.obfuscatedAccountId == customer.getString("googleObfuscatedAccountId")
                     // The replacement mode belongs on SubscriptionUpdateParams, whose constants AplynaBillingReplacementMode uses
                     // (CHARGE_FULL_PRICE 5, DEFERRED 6). The per-product replacement params number them differently (4, 5) and
                     // Google Play rejected a base-plan change inside one subscription when they were used.
                     flow.setSubscriptionUpdateParams(BillingFlowParams.SubscriptionUpdateParams.newBuilder().setOldPurchaseToken(current.single().purchaseToken)
                         .setSubscriptionReplacementMode(checkNotNull(options.replacementMode).playValue).build())
                 }
+                if (tagged) flow.setObfuscatedAccountId(customer.getString("googleObfuscatedAccountId"))
                 flow.setProductDetailsParamsList(listOf(product.build()))
                 Triple(row.storeProductId, flow.build(), tokens().keys().asSequence().toSet())
             }

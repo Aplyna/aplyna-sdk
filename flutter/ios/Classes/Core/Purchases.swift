@@ -74,7 +74,7 @@ public final class Purchases: @unchecked Sendable {
     private init(_ configuration: Configuration) {
         let defaults = UserDefaults.standard, key = PurchasesCore.userKey
         let supplied = configuration.appUserID.flatMap { AppUserIDs.isValid($0) ? $0 : nil }
-        let initial = supplied ?? defaults.string(forKey: key) ?? AppUserIDs.anonymous()
+        let initial = supplied ?? defaults.string(forKey: key) ?? PurchasesCore.revenueCatAppUserID() ?? AppUserIDs.anonymous()
         defaults.set(initial, forKey: key)
         user = initial
         core = PurchasesCore(configuration: configuration, appUserID: initial)
@@ -245,7 +245,16 @@ actor PurchasesCore {
                 await self?.handle(result)
             }
         }
-        Task { _ = try? await customerInfo(.fetchCurrent); _ = try? await flushAttributes() }
+        Task { _ = try? await customerInfo(.fetchCurrent); _ = try? await reportAppUserID(); _ = try? await flushAttributes() }
+    }
+    /// An app moving from RevenueCat keeps the App User ID RevenueCat saved on this
+    /// device (standard defaults for older installs, its own suite for newer ones).
+    static func revenueCatAppUserID() -> String? {
+        let key = "com.revenuecat.userdefaults.appUserID.new"
+        for defaults in [UserDefaults.standard, UserDefaults(suiteName: "com.revenuecat.user_defaults")].compactMap({ $0 }) {
+            if let value = defaults.string(forKey: key), AppUserIDs.isValid(value) { return value }
+        }
+        return nil
     }
     func stop() { updates?.cancel(); updates = nil; listeners = [:]; delegateUpdate = nil }
 
@@ -259,13 +268,13 @@ actor PurchasesCore {
     private func connected() async throws -> AplynaBillingClient {
         if let client { return client }
         if let connecting { return try await connecting.value }
-        let configuration = self.configuration
+        let configuration = self.configuration, user = AppUserIDs.isAnonymous(appUserID) ? nil : appUserID
         let task = Task { () throws -> AplynaBillingClient in
             // Apple's verified app transaction when it can be read; the Simulator and the receipt name decide the rest.
             var reported: String?
             if case .verified(let app)? = try? await AppTransaction.shared { reported = app.environment.rawValue.lowercased() }
             let resolved = AplynaBillingClient.resolvedStoreEnvironment(reported: reported, receiptName: Bundle.main.appStoreReceiptURL?.lastPathComponent, simulator: AplynaBillingClient.isSimulator)
-            return try AplynaBillingClient(gatewayURL: configuration.gatewayURL, sdkKey: configuration.apiKey, environment: resolved == "production" ? .production : .sandbox)
+            return try AplynaBillingClient(gatewayURL: configuration.gatewayURL, sdkKey: configuration.apiKey, environment: resolved == "production" ? .production : .sandbox, appUserID: user)
         }
         connecting = task
         defer { connecting = nil }
@@ -390,6 +399,7 @@ actor PurchasesCore {
             UserDefaults.standard.set(Array(seen), forKey: seenKey)
             pending["$appUserId"] = Pending(value: id, updatedAt: Date()); savePending()
         }
+        _ = try? await reportAppUserID()
         _ = try? await flushAttributes()
         return (try await customerInfo(.fetchCurrent), created)
     }
@@ -417,6 +427,17 @@ actor PurchasesCore {
     }
     private func savePending() {
         if let data = try? JSONEncoder().encode(pending) { UserDefaults.standard.set(data, forKey: Self.attributesKey) }
+    }
+    /// The server learns the configured or logged-in App User ID once per billing
+    /// customer, including one created on a new device or after a reinstall.
+    func reportAppUserID() async throws {
+        guard !AppUserIDs.isAnonymous(appUserID) else { return }
+        let id = appUserID, key = Self.userKey + ".reported"
+        let marker = "\(try await connected().serverCredential().customerId)|\(id)"
+        guard UserDefaults.standard.string(forKey: key) != marker else { return }
+        if pending["$appUserId"]?.value != id { pending["$appUserId"] = Pending(value: id, updatedAt: Date()); savePending() }
+        try await flushAttributes()
+        UserDefaults.standard.set(marker, forKey: key)
     }
     /// Unsent attributes are kept on the device and retried on the next call or launch.
     @discardableResult func flushAttributes() async throws -> Int {
